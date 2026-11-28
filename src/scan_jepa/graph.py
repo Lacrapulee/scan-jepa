@@ -5,6 +5,10 @@ Arêtes : calls, contains, imports, references. C'est un MultiDiGraph dont la
 clé d'arête est son type : une même paire de nœuds peut porter plusieurs
 relations. Le découpage (type source, relation, type cible) correspondra
 directement aux types d'arêtes de `HeteroData` (étape 4).
+
+Tous les langages (Python, Rust, C/C++) alimentent le même graphe : un appel
+Rust et un appel Python sont deux arêtes `calls`, l'attribut `language` des
+fonctions permet de les distinguer.
 """
 
 from __future__ import annotations
@@ -14,83 +18,113 @@ from pathlib import Path
 
 import networkx as nx
 
-from .extract_python import ExtractionResult, extract_repo
+from .extract_cpp import extract_cpp
+from .extract_python import extract_repo
+from .extract_rust import extract_rust
 from .files import RepoFile, scan_repo
+from .model import LangExtraction
 from .references import Reference, find_references
 
 
-def build_graph(files: list[RepoFile], result: ExtractionResult,
+def build_graph(files: list[RepoFile], extractions: list[LangExtraction],
                 references: list[Reference]) -> nx.MultiDiGraph:
     graph = nx.MultiDiGraph()
+    parse_errors: dict[str, bool] = {}
+    unresolved: dict[str, int] = {}
+    for ext in extractions:
+        parse_errors.update(ext.parse_errors)
+        unresolved.update(ext.unresolved)
 
     # --- Fichiers (File / Asset) -------------------------------------------
-    skipped = set(result.skipped_files)
     for f in files:
         attrs = dict(kind=f.kind, path=f.path, size=f.size, entropy=f.entropy,
                      language=f.language, magic=f.magic, is_test=f.is_test)
         if not f.is_binary:
             attrs["n_lines"] = f.n_lines
-        if f.language == "python":
-            attrs["parse_error"] = f.path in skipped
-            attrs["unresolved_calls"] = result.unresolved.get(f.path, 0)
+        if f.path in parse_errors:
+            attrs["parse_error"] = parse_errors[f.path]
+            attrs["unresolved_calls"] = unresolved.get(f.path, 0)
         graph.add_node(f.path, **attrs)
 
-    # --- Fonctions + contains ----------------------------------------------
-    for func in result.functions:
-        graph.add_node(
-            func.id,
-            kind="Function",
-            file=func.file,
-            qualname=func.qualname,
-            lineno=func.lineno,
-            end_lineno=func.end_lineno,
-            n_lines=func.end_lineno - func.lineno + 1,
-            is_async=func.is_async,
-            is_method=func.is_method,
-            n_calls=len(func.calls),
-            unresolved_calls=result.unresolved.get(func.id, 0),
-        )
-        if func.file in graph:
-            graph.add_edge(func.file, func.id, key="contains", kind="contains")
+    for ext in extractions:
+        # --- Fonctions + contains ------------------------------------------
+        for func in ext.functions:
+            graph.add_node(
+                func.id,
+                kind="Function",
+                file=func.file,
+                qualname=func.qualname,
+                language=func.language,
+                lineno=func.lineno,
+                end_lineno=func.end_lineno,
+                n_lines=func.end_lineno - func.lineno + 1,
+                is_async=func.is_async,
+                is_method=func.is_method,
+                is_local=func.is_local,
+                n_overloads=func.n_overloads,
+                n_calls=func.n_calls,
+                unresolved_calls=ext.unresolved.get(func.id, 0),
+            )
+            if func.file in graph:
+                graph.add_edge(func.file, func.id, key="contains", kind="contains")
 
-    # --- Dépendances externes ----------------------------------------------
-    for dep_id, is_stdlib in sorted(result.dependencies.items()):
-        graph.add_node(dep_id, kind="Dependency", name=dep_id[len("dep::"):],
-                       is_stdlib=is_stdlib)
+        # --- Dépendances externes ------------------------------------------
+        for dep_id, attrs in sorted(ext.dependencies.items()):
+            graph.add_node(dep_id, kind="Dependency", **attrs)
 
-    # --- calls (fonction ou fichier → fonction) ------------------------------
-    for (caller, callee), count in sorted(result.edges.items()):
-        graph.add_edge(caller, callee, key="calls", kind="calls", weight=count)
-
-    # --- imports (fichier → fichier ou dépendance) ---------------------------
-    for (src, dst), (count, lineno) in sorted(result.imports.items()):
-        graph.add_edge(src, dst, key="imports", kind="imports", weight=count,
-                       lineno=lineno)
+    for ext in extractions:
+        # --- calls (fonction ou fichier → fonction) --------------------------
+        for (caller, callee), edge in sorted(ext.calls.items()):
+            graph.add_edge(caller, callee, key="calls", kind="calls",
+                           weight=edge.weight, resolution=edge.resolution)
+        # --- imports (fichier → fichier ou dépendance) -----------------------
+        for (src, dst), (count, lineno) in sorted(ext.imports.items()):
+            if graph.has_edge(src, dst, "imports"):
+                graph.edges[src, dst, "imports"]["weight"] += count
+            else:
+                graph.add_edge(src, dst, key="imports", kind="imports",
+                               weight=count, lineno=lineno)
 
     # --- references (fonction ou fichier → fichier ou asset) -----------------
     for ref in references:
         if graph.has_edge(ref.source, ref.target, "references"):
-            graph.edges[ref.source, ref.target, "references"]["weight"] += 1
+            data = graph.edges[ref.source, ref.target, "references"]
+            data["weight"] += 1
+            data["embeds"] = data["embeds"] or ref.embeds
         else:
             graph.add_edge(ref.source, ref.target, key="references", kind="references",
-                           weight=1, match=ref.match, lineno=ref.lineno)
+                           weight=1, match=ref.match, lineno=ref.lineno,
+                           embeds=ref.embeds)
 
-    graph.graph.update(
-        n_python_files=len(result.modules),
-        n_skipped_files=len(result.skipped_files),
-        n_call_sites=sum(len(f.calls) for f in result.functions)
-        + sum(len(m.module_calls) for m in result.modules),
-        n_unresolved_call_sites=sum(result.unresolved.values()),
-        n_unresolved_imports=result.unresolved_imports,
-    )
+    # Statistiques (scalaires uniquement : GraphML n'accepte pas les dict)
+    graph.graph["n_unresolved_imports"] = sum(e.unresolved_imports for e in extractions)
+    graph.graph["n_call_sites"] = sum(e.n_call_sites for e in extractions)
+    graph.graph["n_unresolved_call_sites"] = sum(sum(e.unresolved.values())
+                                                 for e in extractions)
+    for ext in extractions:
+        key = ext.language.replace("/", "_")
+        graph.graph[f"{key}_files"] = len(ext.parse_errors)
+        graph.graph[f"{key}_parse_errors"] = sum(ext.parse_errors.values())
+        graph.graph[f"{key}_call_sites"] = ext.n_call_sites
+        graph.graph[f"{key}_unresolved_calls"] = sum(ext.unresolved.values())
+        graph.graph[f"{key}_unresolved_imports"] = ext.unresolved_imports
     return graph
+
+
+def extract_all(repo_root: str | Path, files: list[RepoFile]) -> list[LangExtraction]:
+    paths = [f.path for f in files if not f.is_binary]
+    return [
+        extract_repo(repo_root).to_extraction(),
+        extract_rust(repo_root, paths),
+        extract_cpp(repo_root, paths),
+    ]
 
 
 def graph_from_repo(repo_root: str | Path) -> nx.MultiDiGraph:
     files = scan_repo(repo_root)
-    result = extract_repo(repo_root)
-    references = find_references(result, [f.path for f in files])
-    return build_graph(files, result, references)
+    extractions = extract_all(repo_root, files)
+    references = find_references(extractions, [f.path for f in files])
+    return build_graph(files, extractions, references)
 
 
 def count_by_kind(graph: nx.MultiDiGraph) -> tuple[Counter, Counter]:

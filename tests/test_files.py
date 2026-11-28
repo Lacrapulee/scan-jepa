@@ -69,6 +69,9 @@ def test_scan_mini_repo():
         "README.md", "broken.py", "main.py",
         "pkg/__init__.py", "pkg/core.py", "pkg/settings.toml", "pkg/utils.py",
         "scripts/prepare.py", "tests/files/bad.xz",
+        "native/rust/Cargo.toml", "native/rust/src/lib.rs",
+        "native/rust/src/engine.rs", "native/rust/src/util.rs",
+        "native/cpp/util.h", "native/cpp/util.c", "native/cpp/main.cpp",
     }
     bad = files["tests/files/bad.xz"]
     assert bad.kind == "Asset" and bad.is_binary

@@ -18,7 +18,7 @@ import posixpath
 from collections import defaultdict
 from dataclasses import dataclass
 
-from .extract_python import ExtractionResult
+from .model import LangExtraction
 
 MAX_LITERAL_LEN = 512
 
@@ -29,6 +29,7 @@ class Reference:
     target: str     # chemin du fichier visé (File ou Asset)
     match: str      # "exact" | "relative" | "suffix"
     lineno: int
+    embeds: bool = False  # fichier intégré au binaire (`include_bytes!`)
 
 
 class PathIndex:
@@ -77,15 +78,14 @@ class PathIndex:
         return None if target == from_file else (target, match)
 
 
-def find_references(result: ExtractionResult, repo_paths: list[str]) -> list[Reference]:
+def find_references(extractions: list[LangExtraction],
+                    repo_paths: list[str]) -> list[Reference]:
     index = PathIndex(repo_paths)
     refs: list[Reference] = []
-    for module in result.modules:
-        scopes = [(f.id, f.strings) for f in module.functions.values()]
-        scopes.append((module.file, module.module_strings))
-        for source_id, strings in scopes:
-            for lit in strings:
-                found = index.resolve(lit.value, module.file)
-                if found:
-                    refs.append(Reference(source_id, found[0], found[1], lit.lineno))
+    for ext in extractions:
+        for source_id, file, lit in ext.strings:
+            found = index.resolve(lit.value, file)
+            if found:
+                refs.append(Reference(source_id, found[0], found[1], lit.lineno,
+                                      lit.embeds))
     return refs

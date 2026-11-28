@@ -11,6 +11,10 @@ dependencies = [
     "networkx>=3.2",
     "matplotlib>=3.8",
     "scipy>=1.11",  # requis par nx.spring_layout au-delà de 500 nœuds
+    "tree-sitter>=0.25",
+    "tree-sitter-rust>=0.24",
+    "tree-sitter-c>=0.24",
+    "tree-sitter-cpp>=0.23",
 ]
 
 [project.optional-dependencies]

@@ -13,7 +13,8 @@ ALL_KINDS = ["Function", "File", "Asset", "Dependency"]
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="scan_jepa", description="Graphe hétérogène d'un dépôt (étapes 1-2)")
+        prog="scan_jepa",
+        description="Graphe hétérogène d'un dépôt (Python, Rust, C/C++)")
     parser.add_argument("repo", type=Path, help="racine du dépôt à analyser")
     parser.add_argument("--png", type=Path, help="chemin du rendu PNG")
     parser.add_argument("--graphml", type=Path, help="chemin de l'export GraphML")
@@ -36,16 +37,27 @@ def main(argv: list[str] | None = None) -> int:
     nodes, edges = count_by_kind(graph)
     print("Nœuds  : " + ", ".join(f"{k}={nodes.get(k, 0)}" for k in ALL_KINDS))
     print("Arêtes : " + ", ".join(f"{k}={v}" for k, v in sorted(edges.items())))
-    print(f"Fichiers Python : {s['n_python_files']} analysés, "
-          f"{s['n_skipped_files']} en erreur de syntaxe")
-    print(f"Appels non résolus  : {s['n_unresolved_call_sites']} / {s['n_call_sites']}")
-    print(f"Imports non résolus : {s['n_unresolved_imports']}")
+    print(f"{'langage':<8} {'fichiers':>8} {'erreurs':>8} {'appels':>8} "
+          f"{'non rés.':>9} {'imports non rés.':>17}")
+    for lang in ("python", "rust", "c_cpp"):
+        if s.get(f"{lang}_files"):
+            print(f"{lang:<8} {s[f'{lang}_files']:>8} {s[f'{lang}_parse_errors']:>8} "
+                  f"{s[f'{lang}_call_sites']:>8} {s[f'{lang}_unresolved_calls']:>9} "
+                  f"{s[f'{lang}_unresolved_imports']:>17}")
+    resolutions = {}
+    for _, _, k, d in graph.edges(keys=True, data=True):
+        if k == "calls":
+            resolutions[d["resolution"]] = resolutions.get(d["resolution"], 0) + 1
+    print("Arêtes calls par résolution : "
+          + ", ".join(f"{r}={n}" for r, n in sorted(resolutions.items())))
 
     if args.edges:
         wanted = None if args.edges == "all" else set(args.edges.split(","))
         for u, v, k, d in sorted(graph.edges(keys=True, data=True)):
             if wanted is None or k in wanted:
                 extra = f" [{d['match']}]" if "match" in d else ""
+                extra += " [embeds]" if d.get("embeds") else ""
+                extra += f" [{d['resolution']}]" if "resolution" in d else ""
                 weight = f" (x{d['weight']})" if d.get("weight", 1) > 1 else ""
                 print(f"  {k:<10} {u}  ->  {v}{extra}{weight}")
 

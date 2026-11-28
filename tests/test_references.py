@@ -50,6 +50,8 @@ def test_reference_edges(graph):
         ("scripts/prepare.py::checksum", "tests/files/bad.xz", "suffix"),
         ("scripts/prepare.py::describe", "README.md", "exact"),
         ("pkg/core.py", "pkg/settings.toml", "relative"),   # niveau module
+        ("native/rust/src/lib.rs", "tests/files/bad.xz", "relative"),  # include_bytes!
+        ("native/cpp/main.cpp::app.Loader.parse", "tests/files/bad.xz", "relative"),
     }
 
 
@@ -70,12 +72,13 @@ def test_contains_edges(graph):
 
 
 def test_xz_like_chain(graph):
-    """Le scénario visé : on doit pouvoir remonter de l'asset binaire au script."""
+    """Le scénario visé : on doit pouvoir remonter de l'asset binaire à tous
+    les codes qui le lisent ou l'intègrent, et à leurs fichiers."""
     readers = {u for u, _, k in graph.in_edges("tests/files/bad.xz", keys=True)
                if k == "references"}
-    owners = {u for r in readers for u, _, k in graph.in_edges(r, keys=True)
-              if k == "contains"}
-    assert owners == {"scripts/prepare.py"}
+    files = {graph.nodes[r]["file"] if graph.nodes[r]["kind"] == "Function" else r
+             for r in readers}
+    assert files == {"scripts/prepare.py", "native/rust/src/lib.rs", "native/cpp/main.cpp"}
 
 
 def test_graphml_roundtrip(graph, tmp_path):

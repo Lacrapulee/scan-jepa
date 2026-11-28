@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .files import iter_repo_files
+from .model import FunctionNode, LangExtraction, RawCall, StrLit
+from .model import dependency_id as _dependency_id
 
 logger = logging.getLogger(__name__)
 
@@ -40,27 +42,6 @@ STDLIB_MODULES = sys.stdlib_module_names
 # --------------------------------------------------------------------------- #
 # Structures de données
 # --------------------------------------------------------------------------- #
-
-@dataclass(frozen=True)
-class RawCall:
-    """Un appel tel qu'il est écrit dans le code, avant résolution.
-
-    kind :
-      - "name" : `f()`             → target = "f"
-      - "self" : `self.m()`        → target = "m"
-      - "attr" : `a.b.c()`         → target = "a.b.c"
-      - "dynamic" : `x[0]()`, `f()()`… → impossible à résoudre statiquement
-    """
-    kind: str
-    target: str
-
-
-@dataclass(frozen=True)
-class StrLit:
-    """Une chaîne littérale (ou un chemin recollé à partir de littéraux)."""
-    value: str
-    lineno: int
-
 
 @dataclass(frozen=True)
 class ImportRecord:
@@ -445,7 +426,7 @@ class CallResolver:
 
 
 def dependency_id(name: str) -> str:
-    return f"dep::{name}"
+    return _dependency_id("py", name)
 
 
 # --------------------------------------------------------------------------- #
@@ -469,15 +450,36 @@ class ExtractionResult:
     def functions(self) -> list[FunctionInfo]:
         return [f for m in self.modules for f in m.functions.values()]
 
-    @property
-    def dependencies(self) -> dict[str, bool]:
-        """dep::nom → appartient à la bibliothèque standard ?"""
-        deps = {}
+    def to_extraction(self) -> LangExtraction:
+        """Conversion vers le format commun à tous les langages."""
+        ext = LangExtraction("python")
+        for m in self.modules:
+            ext.parse_errors[m.file] = False
+        for f in self.skipped_files:
+            ext.parse_errors[f] = True
+        for func in self.functions:
+            ext.functions.append(FunctionNode(
+                file=func.file, qualname=func.qualname, language="python",
+                lineno=func.lineno, end_lineno=func.end_lineno,
+                is_method=func.is_method, is_async=func.is_async,
+                n_calls=len(func.calls)))
+            ext.strings.extend((func.id, func.file, s) for s in func.strings)
+        for m in self.modules:
+            ext.strings.extend((m.file, m.file, s) for s in m.module_strings)
+        for (src, dst), count in self.edges.items():
+            for _ in range(count):
+                ext.add_call(src, dst, "scope")  # Python : résolution par portée/imports
+        ext.unresolved = dict(self.unresolved)
+        ext.n_call_sites = (sum(len(f.calls) for f in self.functions)
+                            + sum(len(m.module_calls) for m in self.modules))
+        ext.imports = dict(self.imports)
+        ext.unresolved_imports = self.unresolved_imports
+        prefix = _dependency_id("py", "")
         for _, target in self.imports:
-            if target.startswith("dep::"):
-                name = target[len("dep::"):]
-                deps[target] = name in STDLIB_MODULES
-        return deps
+            if target.startswith(prefix):
+                name = target[len(prefix):]
+                ext.add_dependency("py", name, name in STDLIB_MODULES)
+        return ext
 
 
 def extract_repo(repo_root: str | Path) -> ExtractionResult:

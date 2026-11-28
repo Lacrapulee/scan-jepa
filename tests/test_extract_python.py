@@ -43,7 +43,9 @@ EXPECTED_CALLS = {
 
 
 def _edges_of(graph: nx.MultiDiGraph, kind: str) -> set[tuple[str, str]]:
-    return {(u, v) for u, v, k in graph.edges(keys=True) if k == kind}
+    # Partie Python uniquement (les fichiers Rust/C++ du mini-dépôt sont sous native/)
+    return {(u, v) for u, v, k in graph.edges(keys=True)
+            if k == kind and not u.startswith("native/")}
 
 
 @pytest.fixture(scope="module")
@@ -52,7 +54,8 @@ def graph() -> nx.MultiDiGraph:
 
 
 def test_function_nodes(graph):
-    functions = {n for n, d in graph.nodes(data=True) if d["kind"] == "Function"}
+    functions = {n for n, d in graph.nodes(data=True)
+                 if d["kind"] == "Function" and d["language"] == "python"}
     assert functions == EXPECTED_FUNCTIONS
 
 
@@ -111,15 +114,16 @@ def test_import_edges(graph):
         ("pkg/__init__.py", "pkg/core.py"),   # from .core import helper
         ("pkg/utils.py", "pkg/core.py"),      # import pkg.core + from .core import …
         ("pkg/utils.py", "pkg/__init__.py"),  # from pkg import helper
-        ("scripts/prepare.py", "dep::os"),    # externe
+        ("scripts/prepare.py", "dep::py::os"),    # externe
     }
     assert graph.edges["pkg/utils.py", "pkg/core.py", "imports"]["weight"] == 2
 
 
 def test_dependency_nodes(graph):
-    deps = {n: d for n, d in graph.nodes(data=True) if d["kind"] == "Dependency"}
-    assert set(deps) == {"dep::os"}
-    assert deps["dep::os"]["is_stdlib"] is True
+    deps = {n: d for n, d in graph.nodes(data=True)
+            if d["kind"] == "Dependency" and d["ecosystem"] == "py"}
+    assert set(deps) == {"dep::py::os"}
+    assert deps["dep::py::os"]["is_stdlib"] is True
 
 
 # --- Chemins recollés -----------------------------------------------------
@@ -194,4 +198,4 @@ def test_skip_dirs(tmp_path):
 def test_relative_import_outside_repo_is_unresolved(tmp_path):
     g = _graph_of(tmp_path, {"a.py": "from .. import x\nfrom .missing import y\n"})
     assert _edges_of(g, "imports") == set()
-    assert g.graph["n_unresolved_imports"] == 1   # `from ..` est ignoré d'office
+    assert g.graph["python_unresolved_imports"] == 1   # `from ..` est ignoré d'office
