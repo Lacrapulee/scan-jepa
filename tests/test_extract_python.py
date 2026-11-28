@@ -43,9 +43,9 @@ EXPECTED_CALLS = {
 
 
 def _edges_of(graph: nx.MultiDiGraph, kind: str) -> set[tuple[str, str]]:
-    # Partie Python uniquement (les fichiers Rust/C++ du mini-dépôt sont sous native/)
+    # Partie Python uniquement : la source est un fichier .py ou une de ses fonctions
     return {(u, v) for u, v, k in graph.edges(keys=True)
-            if k == kind and not u.startswith("native/")}
+            if k == kind and u.split("::")[0].endswith(".py")}
 
 
 @pytest.fixture(scope="module")

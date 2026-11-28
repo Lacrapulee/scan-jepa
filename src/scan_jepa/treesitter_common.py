@@ -16,8 +16,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
+import tree_sitter_bash
 import tree_sitter_c
 import tree_sitter_cpp
+import tree_sitter_make
 import tree_sitter_rust
 from tree_sitter import Language, Node, Parser
 
@@ -25,7 +27,8 @@ from .model import FunctionNode, RawCall, StrLit
 
 logger = logging.getLogger(__name__)
 
-_GRAMMARS = {"c": tree_sitter_c, "cpp": tree_sitter_cpp, "rust": tree_sitter_rust}
+_GRAMMARS = {"c": tree_sitter_c, "cpp": tree_sitter_cpp, "rust": tree_sitter_rust,
+             "bash": tree_sitter_bash, "make": tree_sitter_make}
 
 # Au-delà, on suppose un fichier généré (amalgamation, tables…) et on l'ignore
 MAX_PARSE_BYTES = 8 * 1024 * 1024

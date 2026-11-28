@@ -72,6 +72,8 @@ def test_scan_mini_repo():
         "native/rust/Cargo.toml", "native/rust/src/lib.rs",
         "native/rust/src/engine.rs", "native/rust/src/util.rs",
         "native/cpp/util.h", "native/cpp/util.c", "native/cpp/main.cpp",
+        "native/rust/build.rs", "Makefile", "build.sh", "scripts/env.sh",
+        ".github/workflows/ci.yml", ".github/actions/setup/action.yml",
     }
     bad = files["tests/files/bad.xz"]
     assert bad.kind == "Asset" and bad.is_binary

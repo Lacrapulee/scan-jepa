@@ -91,6 +91,31 @@ class LangExtraction:
     dependencies: dict[str, dict] = field(default_factory=dict)
     # (ID source, fichier de la source, chaîne) — pour les arêtes `references`
     strings: list[tuple[str, str, StrLit]] = field(default_factory=list)
+    # Nœuds et arêtes d'autres types (BuildStep, CIJob ; executes, reads,
+    # writes, depends_on…) : id → attributs, (source, cible, type) → attributs
+    extra_nodes: dict[str, dict] = field(default_factory=dict)
+    extra_edges: dict[tuple[str, str, str], dict] = field(default_factory=dict)
+    # Attributs à ajouter à des nœuds existants (File, Function…) : id → attributs
+    node_attrs: dict[str, dict] = field(default_factory=dict)
+
+    def bump_attrs(self, node_id: str, **counts: int) -> None:
+        """Ajoute des compteurs à un nœud (ils s'additionnent)."""
+        attrs = self.node_attrs.setdefault(node_id, {})
+        for key, value in counts.items():
+            attrs[key] = attrs.get(key, 0) + value
+
+    def add_node(self, node_id: str, kind: str, **attrs) -> None:
+        self.extra_nodes[node_id] = {"kind": kind, **attrs}
+
+    def add_edge(self, source: str, target: str, kind: str, **attrs) -> None:
+        """Arête générique ; une arête répétée voit son poids augmenter."""
+        if source == target:
+            return
+        edge = self.extra_edges.get((source, target, kind))
+        if edge is None:
+            self.extra_edges[(source, target, kind)] = {"weight": 1, **attrs}
+        else:
+            edge["weight"] += 1
 
     def add_call(self, source: str, target: str, resolution: str) -> None:
         edge = self.calls.get((source, target))

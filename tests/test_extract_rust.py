@@ -35,6 +35,7 @@ def test_rust_functions(graph):
         R + "util.rs::log",
         R + "util.rs::checksum",
         R + "util.rs::shadow",
+        "native/rust/build.rs::main",          # script de build Cargo
     }
 
 

@@ -52,6 +52,10 @@ def test_reference_edges(graph):
         ("pkg/core.py", "pkg/settings.toml", "relative"),   # niveau module
         ("native/rust/src/lib.rs", "tests/files/bad.xz", "relative"),  # include_bytes!
         ("native/cpp/main.cpp::app.Loader.parse", "tests/files/bad.xz", "relative"),
+        ("native/rust/build.rs::main", "tests/files/bad.xz", "relative"),
+        ("Makefile::check", "tests/files/bad.xz", "exact"),     # via $(PAYLOAD)
+        ("Makefile::prepare", "README.md", "exact"),
+        ("build.sh::unpack", "tests/files/bad.xz", "exact"),    # via "$PAYLOAD"
     }
 
 
@@ -67,8 +71,9 @@ def test_contains_edges(graph):
     contains = {(u, v) for u, v, k in graph.edges(keys=True) if k == "contains"}
     functions = {n for n, d in graph.nodes(data=True) if d["kind"] == "Function"}
     # Chaque fonction est contenue par exactement un fichier : le sien
-    assert {v for _, v in contains} == functions
-    assert all(v.split("::")[0] == u for u, v in contains)
+    to_functions = {(u, v) for u, v in contains if v in functions}
+    assert {v for _, v in to_functions} == functions
+    assert all(v.split("::")[0] == u for u, v in to_functions)
 
 
 def test_xz_like_chain(graph):
@@ -76,9 +81,9 @@ def test_xz_like_chain(graph):
     les codes qui le lisent ou l'intègrent, et à leurs fichiers."""
     readers = {u for u, _, k in graph.in_edges("tests/files/bad.xz", keys=True)
                if k == "references"}
-    files = {graph.nodes[r]["file"] if graph.nodes[r]["kind"] == "Function" else r
-             for r in readers}
-    assert files == {"scripts/prepare.py", "native/rust/src/lib.rs", "native/cpp/main.cpp"}
+    files = {graph.nodes[r].get("file", r) for r in readers}
+    assert files == {"scripts/prepare.py", "native/rust/src/lib.rs", "native/cpp/main.cpp",
+                     "native/rust/build.rs", "Makefile", "build.sh"}
 
 
 def test_graphml_roundtrip(graph, tmp_path):

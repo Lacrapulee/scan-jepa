@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .graph import count_by_kind, graph_from_repo, subgraph_of_kinds, write_graphml
 
-ALL_KINDS = ["Function", "File", "Asset", "Dependency"]
+ALL_KINDS = ["Function", "File", "Asset", "Dependency", "BuildStep", "CIJob"]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -39,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     print("Arêtes : " + ", ".join(f"{k}={v}" for k, v in sorted(edges.items())))
     print(f"{'langage':<8} {'fichiers':>8} {'erreurs':>8} {'appels':>8} "
           f"{'non rés.':>9} {'imports non rés.':>17}")
-    for lang in ("python", "rust", "c_cpp"):
+    for lang in ("python", "rust", "c_cpp", "build"):
         if s.get(f"{lang}_files"):
             print(f"{lang:<8} {s[f'{lang}_files']:>8} {s[f'{lang}_parse_errors']:>8} "
                   f"{s[f'{lang}_call_sites']:>8} {s[f'{lang}_unresolved_calls']:>9} "
@@ -58,8 +58,22 @@ def main(argv: list[str] | None = None) -> int:
                 extra = f" [{d['match']}]" if "match" in d else ""
                 extra += " [embeds]" if d.get("embeds") else ""
                 extra += f" [{d['resolution']}]" if "resolution" in d else ""
+                extra += f" [@{d['ref']}{' épinglé' if d.get('pinned') else ''}]" \
+                    if d.get("ref") else ""
                 weight = f" (x{d['weight']})" if d.get("weight", 1) > 1 else ""
                 print(f"  {k:<10} {u}  ->  {v}{extra}{weight}")
+
+    # Signaux de risque relevés dans le shell et la CI
+    risky = [(n, d) for n, d in graph.nodes(data=True)
+             if d.get("n_eval") or d.get("n_pipe_to_shell")
+             or d.get("untrusted_input_in_run") or d.get("trigger_pull_request_target")]
+    if risky:
+        print("\nSignaux à relire :")
+        for n, d in sorted(risky)[:30]:
+            flags = [f"{k}={d[k]}" for k in ("n_eval", "n_pipe_to_shell") if d.get(k)]
+            flags += [k for k in ("untrusted_input_in_run", "trigger_pull_request_target")
+                      if d.get(k)]
+            print(f"  {n}  ({', '.join(flags)})")
 
     if args.top_entropy:
         files = sorted(((d["entropy"], n, d) for n, d in graph.nodes(data=True)

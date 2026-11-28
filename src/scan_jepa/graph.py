@@ -1,7 +1,8 @@
 """Construction du graphe hétérogène du dépôt (networkx).
 
-Nœuds : Function, File, Asset, Dependency (attribut `kind`).
-Arêtes : calls, contains, imports, references. C'est un MultiDiGraph dont la
+Nœuds : Function, File, Asset, Dependency, BuildStep, CIJob (attribut `kind`).
+Arêtes : calls, contains, imports, references, executes, reads, writes,
+depends_on. C'est un MultiDiGraph dont la
 clé d'arête est son type : une même paire de nœuds peut porter plusieurs
 relations. Le découpage (type source, relation, type cible) correspondra
 directement aux types d'arêtes de `HeteroData` (étape 4).
@@ -18,6 +19,7 @@ from pathlib import Path
 
 import networkx as nx
 
+from .extract_build import extract_build
 from .extract_cpp import extract_cpp
 from .extract_python import extract_repo
 from .extract_rust import extract_rust
@@ -72,6 +74,16 @@ def build_graph(files: list[RepoFile], extractions: list[LangExtraction],
         for dep_id, attrs in sorted(ext.dependencies.items()):
             graph.add_node(dep_id, kind="Dependency", **attrs)
 
+        # --- Autres nœuds (BuildStep, CIJob) -------------------------------
+        for node_id, attrs in sorted(ext.extra_nodes.items()):
+            graph.add_node(node_id, **attrs)
+
+    # Attributs ajoutés à des nœuds existants (compteurs de risque du shell…)
+    for ext in extractions:
+        for node_id, attrs in ext.node_attrs.items():
+            if node_id in graph:
+                graph.nodes[node_id].update(attrs)
+
     for ext in extractions:
         # --- calls (fonction ou fichier → fonction) --------------------------
         for (caller, callee), edge in sorted(ext.calls.items()):
@@ -84,6 +96,20 @@ def build_graph(files: list[RepoFile], extractions: list[LangExtraction],
             else:
                 graph.add_edge(src, dst, key="imports", kind="imports",
                                weight=count, lineno=lineno)
+
+    # --- Arêtes génériques (executes, reads, writes, depends_on, contains…) -----
+    # On n'invente jamais de nœud : une arête vers une cible inconnue (job absent,
+    # fonction main manquante…) est écartée et comptée.
+    dropped = 0
+    for ext in extractions:
+        for (src, dst, kind), attrs in sorted(ext.extra_edges.items()):
+            if src not in graph or dst not in graph:
+                dropped += 1
+            elif graph.has_edge(src, dst, kind):
+                graph.edges[src, dst, kind]["weight"] += attrs.get("weight", 1)
+            else:
+                graph.add_edge(src, dst, key=kind, kind=kind, **attrs)
+    graph.graph["n_dropped_edges"] = dropped
 
     # --- references (fonction ou fichier → fichier ou asset) -----------------
     for ref in references:
@@ -117,6 +143,7 @@ def extract_all(repo_root: str | Path, files: list[RepoFile]) -> list[LangExtrac
         extract_repo(repo_root).to_extraction(),
         extract_rust(repo_root, paths),
         extract_cpp(repo_root, paths),
+        extract_build(repo_root, files),
     ]
 
 

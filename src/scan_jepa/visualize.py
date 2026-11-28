@@ -19,12 +19,18 @@ NODE_STYLE = {  # type → (forme matplotlib, couleur)
     "File": ("s", "#F58518"),
     "Asset": ("^", "#E45756"),
     "Dependency": ("D", "#9D9D9D"),
+    "BuildStep": ("p", "#54A24B"),
+    "CIJob": ("h", "#B279A2"),
 }
 EDGE_COLOR = {
     "calls": "#4C78A8",
     "contains": "#CCCCCC",
     "imports": "#F58518",
     "references": "#E45756",
+    "executes": "#54A24B",
+    "reads": "#72B7B2",
+    "writes": "#FF9DA6",
+    "depends_on": "#B279A2",
 }
 
 
@@ -34,6 +40,8 @@ def _label(node: str, data: dict) -> str:
         return data["qualname"]
     if kind == "Dependency":
         return data["name"]
+    if kind in ("BuildStep", "CIJob"):
+        return node.split("::", 1)[-1]
     return node  # chemin du fichier
 
 

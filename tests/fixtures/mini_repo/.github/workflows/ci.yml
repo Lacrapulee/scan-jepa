@@ -1,0 +1,26 @@
+name: ci
+on:
+  push:
+  pull_request_target:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@1482605bfc5719782e1267fd0c0cc350fe7646b8
+      - name: Run checks
+        run: |
+          make check
+          echo "${{ github.event.pull_request.title }}"
+  test:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - id: unit
+        run: python -m pytest tests
+      - uses: ./.github/actions/setup
