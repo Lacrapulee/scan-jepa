@@ -1,9 +1,9 @@
-"""Extraction des fonctions et des appels d'un dépôt Python, via le module `ast`.
+"""Extraction des fonctions, appels, imports et chaînes d'un dépôt Python, via `ast`.
 
 Analogie vision : `ast.parse` fait pour le code ce qu'une segmentation hiérarchique
 fait pour une image. Le texte brut (les « pixels ») devient un arbre d'objets
 emboîtés : module → classe → fonction → instruction. On récupère ici les régions
-« fonction » et, pour chacune, la liste des appels qu'elle contient.
+« fonction » et, pour chacune, la liste des appels et des chaînes qu'elle contient.
 
 La résolution des appels est statique et « au mieux » :
   1. `f()`          → fonction `f` du même fichier (ou fonction imbriquée locale) ;
@@ -11,23 +11,30 @@ La résolution des appels est statique et « au mieux » :
   3. `x.f()`, `f()` → fonction d'un autre fichier, retrouvée via les imports.
 Tout le reste (bibliothèques externes, appels sur des objets dont on ignore le type,
 appels dynamiques) est seulement compté comme « non résolu ».
+
+Le code exécuté au niveau du module (hors fonctions) est attribué au fichier :
+ses appels deviennent des arêtes `File → Function`.
 """
 
 from __future__ import annotations
 
 import ast
 import logging
-import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .files import iter_repo_files
+
 logger = logging.getLogger(__name__)
 
-# Dossiers jamais parcourus (environnements, caches, artefacts de build)
-SKIP_DIRS = {
-    ".git", ".hg", ".svn", ".venv", "venv", "env", "__pycache__", "node_modules",
-    "build", "dist", ".tox", ".nox", ".mypy_cache", ".pytest_cache", "site-packages",
+# Fonctions qui assemblent des chemins : `os.path.join("a", "b")` → "a/b"
+PATH_JOIN_FUNCS = {
+    "os.path.join", "path.join", "posixpath.join", "join",
+    "Path", "pathlib.Path", "PurePath", "PurePosixPath", "pathlib.PurePath",
 }
+
+STDLIB_MODULES = sys.stdlib_module_names
 
 
 # --------------------------------------------------------------------------- #
@@ -48,6 +55,20 @@ class RawCall:
     target: str
 
 
+@dataclass(frozen=True)
+class StrLit:
+    """Une chaîne littérale (ou un chemin recollé à partir de littéraux)."""
+    value: str
+    lineno: int
+
+
+@dataclass(frozen=True)
+class ImportRecord:
+    target: str        # module visé, ex. "pkg.core" ou "pkg.core.helper"
+    lineno: int
+    is_relative: bool  # `from .x import y` : forcément interne au dépôt
+
+
 @dataclass
 class FunctionInfo:
     file: str                 # chemin relatif au dépôt, séparateurs « / »
@@ -58,6 +79,7 @@ class FunctionInfo:
     is_method: bool
     class_qualname: str | None    # classe dont `self` est l'instance (si connue)
     calls: list[RawCall] = field(default_factory=list)
+    strings: list[StrLit] = field(default_factory=list)
 
     @property
     def id(self) -> str:
@@ -71,8 +93,11 @@ class ModuleInfo:
     names: list[str]                  # noms de module possibles, ex. ["pkg.core"]
     is_package: bool                  # True pour un __init__.py
     imports: dict[str, str] = field(default_factory=dict)  # nom local → cible pointée
+    import_records: list[ImportRecord] = field(default_factory=list)
     functions: dict[str, FunctionInfo] = field(default_factory=dict)  # qualname → info
     classes: set[str] = field(default_factory=set)         # qualnames des classes
+    module_calls: list[RawCall] = field(default_factory=list)    # code hors fonctions
+    module_strings: list[StrLit] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #
@@ -119,24 +144,62 @@ def _classify_call(call: ast.Call, self_name: str | None) -> RawCall:
     return RawCall("attr", dotted)
 
 
-def _iter_body_calls(nodes: list[ast.stmt]):
-    """Tous les `ast.Call` d'un corps de fonction, SANS descendre dans les
-    fonctions/classes imbriquées (elles forment leurs propres nœuds)."""
-    nested = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
-    # Le filtre s'applique dès le premier niveau : une instruction `def` du corps
-    # est elle-même une définition imbriquée.
-    stack: list[ast.AST] = [n for n in reversed(nodes) if not isinstance(n, nested)]
+def fold_path(node: ast.AST) -> str | None:
+    """Valeur d'une expression de chemin construite uniquement à partir de littéraux.
+
+    "a/b"                        → "a/b"
+    os.path.join("a", "b")       → "a/b"
+    Path("a") / "b"              → "a/b"
+    "a/" + "b"                   → "a/b"
+    Tout ce qui dépend d'une variable → None.
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if (isinstance(node, ast.Call) and node.args and not node.keywords
+            and _dotted_name(node.func) in PATH_JOIN_FUNCS):
+        parts = [fold_path(a) for a in node.args]
+        if all(p is not None for p in parts):
+            return "/".join(parts)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Div, ast.Add)):
+        left, right = fold_path(node.left), fold_path(node.right)
+        if left is not None and right is not None:
+            return f"{left}/{right}" if isinstance(node.op, ast.Div) else left + right
+    return None
+
+
+def _scan_scope(nodes: list[ast.stmt], skip: tuple[type, ...],
+                self_name: str | None) -> tuple[list[RawCall], list[StrLit]]:
+    """Appels et chaînes d'une portée, sans descendre dans les nœuds de type `skip`
+    (les définitions imbriquées forment leurs propres nœuds du graphe).
+
+    Une expression de chemin recollée (`os.path.join("a", "b")`) est enregistrée
+    en entier ; ses morceaux ("a", "b") ne sont pas enregistrés séparément.
+    """
+    calls: list[RawCall] = []
+    strings: list[StrLit] = []
+    # Pile de (nœud, est-on à l'intérieur d'un chemin déjà recollé ?)
+    stack: list[tuple[ast.AST, bool]] = [
+        (n, False) for n in reversed(nodes) if not isinstance(n, skip)]
     while stack:
-        node = stack.pop()
+        node, in_folded = stack.pop()
         if isinstance(node, ast.Call):
-            yield node
+            calls.append(_classify_call(node, self_name))
+        if not in_folded:
+            folded = fold_path(node)
+            if folded is not None:
+                strings.append(StrLit(folded, getattr(node, "lineno", 0)))
+                in_folded = True
         for child in reversed(list(ast.iter_child_nodes(node))):
-            if not isinstance(child, nested):
-                stack.append(child)
+            if not isinstance(child, skip):
+                stack.append((child, in_folded))
+    return calls, strings
+
+
+NESTED_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
 
 class _DefinitionVisitor:
-    """Parcourt l'arbre et enregistre fonctions, classes et imports d'un module."""
+    """Parcourt l'arbre et enregistre fonctions et classes d'un module."""
 
     def __init__(self, module: ModuleInfo):
         self.module = module
@@ -184,7 +247,7 @@ class _DefinitionVisitor:
             class_qualname=self_ctx[1] if self_ctx else None,
         )
         self_name = self_ctx[0] if self_ctx else None
-        info.calls = [_classify_call(c, self_name) for c in _iter_body_calls(node.body)]
+        info.calls, info.strings = _scan_scope(node.body, NESTED_DEFS, self_name)
         # En cas de redéfinition (même qualname), la dernière définition gagne,
         # comme à l'exécution.
         self.module.functions[qualname] = info
@@ -215,7 +278,7 @@ def _package_of(module: ModuleInfo) -> str:
 
 
 def _collect_imports(tree: ast.Module, module: ModuleInfo) -> None:
-    """Table « nom local → cible » à partir de tous les imports du fichier.
+    """Table « nom local → cible » et liste des imports du fichier.
 
     `import a.b`           → {"a": "a"}           (seul `a` est lié localement)
     `import a.b as z`      → {"z": "a.b"}
@@ -225,6 +288,7 @@ def _collect_imports(tree: ast.Module, module: ModuleInfo) -> None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
+                module.import_records.append(ImportRecord(alias.name, node.lineno, False))
                 if alias.asname:
                     module.imports[alias.asname] = alias.name
                 else:
@@ -233,7 +297,8 @@ def _collect_imports(tree: ast.Module, module: ModuleInfo) -> None:
         elif isinstance(node, ast.ImportFrom):
             base = node.module or ""
             if node.level:  # import relatif
-                pkg_parts = _package_of(module).split(".") if _package_of(module) else []
+                package = _package_of(module)
+                pkg_parts = package.split(".") if package else []
                 up = node.level - 1
                 if up > len(pkg_parts):
                     continue  # import relatif qui sort du dépôt
@@ -241,9 +306,13 @@ def _collect_imports(tree: ast.Module, module: ModuleInfo) -> None:
                 base = ".".join(pkg_parts + ([base] if base else []))
             for alias in node.names:
                 if alias.name == "*":
+                    if base:
+                        module.import_records.append(
+                            ImportRecord(base, node.lineno, bool(node.level)))
                     continue
-                local = alias.asname or alias.name
-                module.imports[local] = f"{base}.{alias.name}" if base else alias.name
+                full = f"{base}.{alias.name}" if base else alias.name
+                module.import_records.append(ImportRecord(full, node.lineno, bool(node.level)))
+                module.imports[alias.asname or alias.name] = full
 
 
 def parse_file(repo_root: Path, path: Path) -> ModuleInfo | None:
@@ -261,23 +330,15 @@ def parse_file(repo_root: Path, path: Path) -> ModuleInfo | None:
     module = ModuleInfo(file=rel_path, names=names, is_package=is_package)
     _collect_imports(tree, module)
     _DefinitionVisitor(module).visit_body(tree.body, [], None, None)
+    # Code au niveau module : on descend dans les corps de classe (attributs de
+    # classe), mais pas dans les fonctions.
+    module.module_calls, module.module_strings = _scan_scope(
+        tree.body, (ast.FunctionDef, ast.AsyncFunctionDef), None)
     return module
 
 
-def iter_python_files(repo_root: Path):
-    """Fichiers .py du dépôt, dans un ordre déterministe."""
-    for dirpath, dirnames, filenames in os.walk(repo_root):
-        # Tri + filtrage en place : os.walk ne descendra que dans ces dossiers
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")
-        )
-        for name in sorted(filenames):
-            if name.endswith(".py"):
-                yield Path(dirpath) / name
-
-
 # --------------------------------------------------------------------------- #
-# Résolution des appels
+# Résolution des appels et des imports
 # --------------------------------------------------------------------------- #
 
 class CallResolver:
@@ -292,12 +353,14 @@ class CallResolver:
             for n in m.names:
                 self.by_name.setdefault(n, m)
 
-    def resolve(self, module: ModuleInfo, func: FunctionInfo, call: RawCall) -> str | None:
+    def resolve(self, module: ModuleInfo, call: RawCall,
+                scope: str | None = None, class_qualname: str | None = None) -> str | None:
+        """scope : qualname de la fonction appelante (None = niveau module)."""
         if call.kind == "name":
-            return self._resolve_local_name(module, func, call.target)
+            return self._resolve_local_name(module, scope, call.target)
         if call.kind == "self":
-            if func.class_qualname:
-                return self._lookup(module, f"{func.class_qualname}.{call.target}")
+            if class_qualname:
+                return self._lookup(module, f"{class_qualname}.{call.target}")
             return None
         if call.kind == "attr":
             root, rest = call.target.split(".", 1)
@@ -309,19 +372,24 @@ class CallResolver:
             return None
         return None  # "dynamic"
 
-    def _resolve_local_name(self, module: ModuleInfo, func: FunctionInfo,
+    def resolve_in_function(self, module: ModuleInfo, func: FunctionInfo,
+                            call: RawCall) -> str | None:
+        return self.resolve(module, call, func.qualname, func.class_qualname)
+
+    def _resolve_local_name(self, module: ModuleInfo, scope: str | None,
                             name: str) -> str | None:
         # 1) Fonction imbriquée visible depuis la portée courante :
         #    dans `a.b`, `f()` peut viser `a.b.f`, puis `a.f`.
         #    (on ne remonte pas dans les portées de classe : Python ne le fait pas)
-        parts = func.qualname.split(".")
-        for i in range(len(parts), 0, -1):
-            prefix = ".".join(parts[:i])
-            if prefix in module.classes:
-                continue
-            found = self._lookup(module, f"{prefix}.{name}")
-            if found:
-                return found
+        if scope:
+            parts = scope.split(".")
+            for i in range(len(parts), 0, -1):
+                prefix = ".".join(parts[:i])
+                if prefix in module.classes:
+                    continue
+                found = self._lookup(module, f"{prefix}.{name}")
+                if found:
+                    return found
         # 2) Définition au niveau module
         found = self._lookup(module, name)
         if found:
@@ -360,6 +428,25 @@ class CallResolver:
             return None
         return None
 
+    def resolve_import(self, record: ImportRecord) -> str | None:
+        """Import → chemin du fichier du dépôt, ou `dep::nom` si externe.
+
+        `from pkg.core import helper` donne la cible "pkg.core.helper" : on prend le
+        plus long préfixe qui est un module du dépôt ("pkg.core" → pkg/core.py).
+        """
+        parts = record.target.split(".")
+        for i in range(len(parts), 0, -1):
+            module = self.by_name.get(".".join(parts[:i]))
+            if module is not None:
+                return module.file
+        if record.is_relative or not parts[0]:
+            return None  # interne mais introuvable : on ne l'invente pas
+        return dependency_id(parts[0])
+
+
+def dependency_id(name: str) -> str:
+    return f"dep::{name}"
+
 
 # --------------------------------------------------------------------------- #
 # Point d'entrée
@@ -369,21 +456,37 @@ class CallResolver:
 class ExtractionResult:
     modules: list[ModuleInfo]
     skipped_files: list[str]
-    # (appelant, appelé) → nombre de sites d'appel
+    # (appelant, appelé) → nombre de sites d'appel. L'appelant est une fonction,
+    # ou un fichier pour le code exécuté au niveau module.
     edges: dict[tuple[str, str], int]
-    # ID de fonction → nombre d'appels non résolus
+    # ID de fonction ou chemin de fichier → nombre d'appels non résolus
     unresolved: dict[str, int]
+    # (fichier, cible) → (nombre d'imports, première ligne). Cible = fichier ou dep::x
+    imports: dict[tuple[str, str], tuple[int, int]]
+    unresolved_imports: int
 
     @property
     def functions(self) -> list[FunctionInfo]:
         return [f for m in self.modules for f in m.functions.values()]
+
+    @property
+    def dependencies(self) -> dict[str, bool]:
+        """dep::nom → appartient à la bibliothèque standard ?"""
+        deps = {}
+        for _, target in self.imports:
+            if target.startswith("dep::"):
+                name = target[len("dep::"):]
+                deps[target] = name in STDLIB_MODULES
+        return deps
 
 
 def extract_repo(repo_root: str | Path) -> ExtractionResult:
     repo_root = Path(repo_root).resolve()
     modules: list[ModuleInfo] = []
     skipped: list[str] = []
-    for path in iter_python_files(repo_root):
+    for path in iter_repo_files(repo_root):
+        if path.suffix != ".py":
+            continue
         module = parse_file(repo_root, path)
         if module is None:
             skipped.append(path.relative_to(repo_root).as_posix())
@@ -393,14 +496,28 @@ def extract_repo(repo_root: str | Path) -> ExtractionResult:
     resolver = CallResolver(modules)
     edges: dict[tuple[str, str], int] = {}
     unresolved: dict[str, int] = {}
+
+    def add_calls(source_id: str, targets: list[str | None]) -> None:
+        unresolved[source_id] = sum(t is None for t in targets)
+        for t in targets:
+            if t is not None:
+                edges[(source_id, t)] = edges.get((source_id, t), 0) + 1
+
+    imports: dict[tuple[str, str], tuple[int, int]] = {}
+    unresolved_imports = 0
     for module in modules:
         for func in module.functions.values():
-            unresolved[func.id] = 0
-            for call in func.calls:
-                target = resolver.resolve(module, func, call)
-                if target is None:
-                    unresolved[func.id] += 1
-                else:
-                    key = (func.id, target)
-                    edges[key] = edges.get(key, 0) + 1
-    return ExtractionResult(modules, skipped, edges, unresolved)
+            add_calls(func.id, [resolver.resolve_in_function(module, func, c)
+                                for c in func.calls])
+        add_calls(module.file, [resolver.resolve(module, c) for c in module.module_calls])
+
+        for record in module.import_records:
+            target = resolver.resolve_import(record)
+            if target is None:
+                unresolved_imports += 1
+                continue
+            if target == module.file:
+                continue  # `from . import x` dans un __init__.py qui se vise lui-même
+            count, first = imports.get((module.file, target), (0, record.lineno))
+            imports[(module.file, target)] = (count + 1, min(first, record.lineno))
+    return ExtractionResult(modules, skipped, edges, unresolved, imports, unresolved_imports)

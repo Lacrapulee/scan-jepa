@@ -20,3 +20,6 @@ class Engine:
 
         step()
         print("done")  # builtin : non résolu
+
+
+CONFIG_FILE = "settings.toml"  # relatif au dossier pkg/ → pkg/settings.toml

@@ -1,4 +1,4 @@
-"""CLI : python -m scan_jepa <dépôt> [--png out.png] [--graphml out.graphml]"""
+"""CLI : python -m scan_jepa <dépôt> [--png out.png] [--graphml out.graphml] ..."""
 
 from __future__ import annotations
 
@@ -6,40 +6,65 @@ import argparse
 import logging
 from pathlib import Path
 
-from .extract_python import extract_repo
-from .graph import build_graph, write_graphml
+from .graph import count_by_kind, graph_from_repo, subgraph_of_kinds, write_graphml
+
+ALL_KINDS = ["Function", "File", "Asset", "Dependency"]
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="scan_jepa", description="Graphe fonctions + appels d'un dépôt Python")
+        prog="scan_jepa", description="Graphe hétérogène d'un dépôt (étapes 1-2)")
     parser.add_argument("repo", type=Path, help="racine du dépôt à analyser")
     parser.add_argument("--png", type=Path, help="chemin du rendu PNG")
     parser.add_argument("--graphml", type=Path, help="chemin de l'export GraphML")
-    parser.add_argument("--edges", action="store_true", help="affiche toutes les arêtes")
+    parser.add_argument("--kinds", default=",".join(ALL_KINDS),
+                        help="types de nœuds à dessiner dans le PNG, séparés par des "
+                             "virgules (défaut : tous)")
+    parser.add_argument("--edges", default="",
+                        help="affiche les arêtes de ces types (ex. imports,references ; "
+                             "'all' pour toutes)")
+    parser.add_argument("--top-entropy", type=int, default=0, metavar="N",
+                        help="affiche les N fichiers d'entropie la plus élevée")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
     if not args.repo.is_dir():
         parser.error(f"dossier introuvable : {args.repo}")
 
-    result = extract_repo(args.repo)
-    graph = build_graph(result)
+    graph = graph_from_repo(args.repo)
     s = graph.graph
-    print(f"Fichiers analysés : {s['n_files']} (ignorés : {s['n_skipped_files']})")
-    print(f"Fonctions (nœuds) : {graph.number_of_nodes()}")
-    print(f"Arêtes calls      : {graph.number_of_edges()}")
-    print(f"Appels non résolus: {s['n_unresolved_call_sites']} / {s['n_call_sites']}")
+    nodes, edges = count_by_kind(graph)
+    print("Nœuds  : " + ", ".join(f"{k}={nodes.get(k, 0)}" for k in ALL_KINDS))
+    print("Arêtes : " + ", ".join(f"{k}={v}" for k, v in sorted(edges.items())))
+    print(f"Fichiers Python : {s['n_python_files']} analysés, "
+          f"{s['n_skipped_files']} en erreur de syntaxe")
+    print(f"Appels non résolus  : {s['n_unresolved_call_sites']} / {s['n_call_sites']}")
+    print(f"Imports non résolus : {s['n_unresolved_imports']}")
 
     if args.edges:
-        for u, v, d in graph.edges(data=True):
-            print(f"  {u}  ->  {v}" + (f"  (x{d['weight']})" if d["weight"] > 1 else ""))
+        wanted = None if args.edges == "all" else set(args.edges.split(","))
+        for u, v, k, d in sorted(graph.edges(keys=True, data=True)):
+            if wanted is None or k in wanted:
+                extra = f" [{d['match']}]" if "match" in d else ""
+                weight = f" (x{d['weight']})" if d.get("weight", 1) > 1 else ""
+                print(f"  {k:<10} {u}  ->  {v}{extra}{weight}")
+
+    if args.top_entropy:
+        files = sorted(((d["entropy"], n, d) for n, d in graph.nodes(data=True)
+                        if d["kind"] in ("File", "Asset")), reverse=True)
+        print(f"\nTop {args.top_entropy} entropie (bits/octet) :")
+        for entropy, n, d in files[: args.top_entropy]:
+            magic = f" magic={d['magic']}" if d["magic"] else ""
+            print(f"  {entropy:5.2f}  {d['kind']:<5}  {d['size']:>9} o  {n}{magic}")
+
     if args.graphml:
         write_graphml(graph, args.graphml)
         print(f"GraphML écrit : {args.graphml}")
     if args.png:
         from .visualize import draw_graph  # import tardif : matplotlib est lent
-        draw_graph(graph, args.png, title=args.repo.resolve().name)
+        kinds = set(args.kinds.split(","))
+        draw_graph(subgraph_of_kinds(graph, kinds), args.png,
+                   title=args.repo.resolve().name)
         print(f"PNG écrit     : {args.png}")
     return 0
 

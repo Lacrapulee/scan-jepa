@@ -10,6 +10,7 @@ requires-python = ">=3.11"
 dependencies = [
     "networkx>=3.2",
     "matplotlib>=3.8",
+    "scipy>=1.11",  # requis par nx.spring_layout au-delà de 500 nœuds
 ]
 
 [project.optional-dependencies]
@@ -20,5 +21,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# Les fixtures sont de faux dépôts : pytest ne doit pas les collecter
-norecursedirs = ["fixtures"]
+# SÉCURITÉ : nos tests sont tous directement dans tests/. On interdit à pytest de
+# descendre dans les sous-dossiers : un dépôt analysé déposé là (fixtures ou vrai
+# dépôt) contient souvent des test_*.py que pytest importerait, donc EXÉCUTERAIT.
+norecursedirs = ["*"]
