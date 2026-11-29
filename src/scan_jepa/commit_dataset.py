@@ -133,6 +133,40 @@ def anchor_of(node_id: str, snap: Snapshot) -> list[int]:
         parts = parts[:-1]
 
 
+def commit_windows(texts: dict, snap: Snapshot, rng: random.Random,
+                   max_windows: int = MAX_WINDOWS):
+    """Ancres et fenêtres ajoutées d'un commit {nœud: (avant, après)}.
+
+    Renvoie (ancres triées, [(texte, indice d'échelle, ancre du nœud)]) ; les
+    nœuds de documentation sont ignorés."""
+    anchors = {}
+    for node in texts:
+        a = anchor_of(node, snap)
+        if a and not node_is_doc(node):
+            anchors[node] = a
+    all_anchors = sorted({a for v in anchors.values() for a in v})
+    wins = []
+    for node, (before, after) in texts.items():
+        if node not in anchors:
+            continue
+        for j, k in enumerate(WINDOW_SCALES):
+            wins += [(w, j, anchors[node][0]) for w in touched_windows(before, after or "", k)]
+    if len(wins) > max_windows:
+        wins = rng.sample(wins, max_windows)
+    return all_anchors, wins
+
+
+def sample_fields(snap: Snapshot, anchors: list[int], wins: list, start: int) -> dict:
+    """Champs communs d'un exemple : ancres, ordre BFS, fenêtres."""
+    return {
+        "anchors": anchors,
+        "bfs": torch.tensor(snap.bfs_order(anchors), dtype=torch.int32),
+        "win_slice": (start, start + len(wins)),
+        "win_scale": torch.tensor([j for _, j, _ in wins], dtype=torch.int8),
+        "win_anchor": torch.tensor([a for _, _, a in wins], dtype=torch.int32),
+    }
+
+
 def build_repo(repo_dir: Path, out_dir: Path, embedder, seed: int = 0) -> dict:
     store = load_text_store(repo_dir)
     records = [json.loads(line) for line in
@@ -156,41 +190,23 @@ def build_repo(repo_dir: Path, out_dir: Path, embedder, seed: int = 0) -> dict:
             snaps[sid] = Snapshot(data, texts, embedder)
             snaps[sid].save(out_dir / f"snap_{sid}.pt")
         snap = snaps[sid]
-        anchors = {}
-        for node in rec["texts"]:
-            a = anchor_of(node, snap)
-            if a and not node_is_doc(node):
-                anchors[node] = a
-        if not anchors:
+        all_anchors, wins = commit_windows(rec["texts"], snap, rng)
+        if not all_anchors:
             skipped["pas d'ancre"] += 1
             continue
-        all_anchors = sorted({a for v in anchors.values() for a in v})
-        wins = []  # (texte, échelle, ancre principale du nœud)
-        for node, (before, after) in rec["texts"].items():
-            if node not in anchors:
-                continue
-            for j, k in enumerate(WINDOW_SCALES):
-                wins += [(w, j, anchors[node][0]) for w in touched_windows(before, after, k)]
         if not wins:
             skipped["pas de fenêtre"] += 1
             continue
-        if len(wins) > MAX_WINDOWS:
-            wins = rng.sample(wins, MAX_WINDOWS)
         embedder.max_tokens = 256  # mêmes réglages que patchcore : cache partagé
         e = embedder.embed([w for w, _, _ in wins])
         start = sum(x.shape[0] for x in win_emb)
         win_emb.append(e.to(torch.float16))
         msg_emb.append(embedder.embed([rec["message"][:2000] or " "]).to(torch.float16))
-        order = snap.bfs_order(all_anchors)
         samples.append({
             "sha": rec["sha"], "date": rec["date"], "snapshot": sid,
             "message": rec["message"].split("\n")[0][:200],
             "informative": informative(rec["message"]),
-            "anchors": all_anchors,
-            "bfs": torch.tensor(order, dtype=torch.int32),
-            "win_slice": (start, start + len(wins)),
-            "win_scale": torch.tensor([j for _, j, _ in wins], dtype=torch.int8),
-            "win_anchor": torch.tensor([a for _, _, a in wins], dtype=torch.int32),
+            **sample_fields(snap, all_anchors, wins, start),
             "msg_index": len(msg_emb) - 1,
         })
     if samples:

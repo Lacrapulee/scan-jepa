@@ -409,7 +409,7 @@ def main(argv: list[str] | None = None) -> int:
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         sched.step()
-        running.append(float(loss))
+        running.append(float(loss.detach()))
         if wandb_run is not None and step % 50 == 0:
             wandb_run.log({"train/loss": sum(running[-50:]) / len(running[-50:]),
                            "train/lr": sched.get_last_lr()[0],
