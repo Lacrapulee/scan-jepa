@@ -24,6 +24,7 @@ auteurs n'est PAS enregistré (inutile, et donnée personnelle).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -88,11 +89,18 @@ class Commit:
     message: str
 
 
-def list_commits(repo: Path, n: int) -> list[Commit]:
-    """Les n commits les plus récents de la chaîne --first-parent, du plus ancien
-    au plus récent. Un commit dont le parent est hors de l'historique récupéré
-    (clone superficiel) est écarté."""
-    raw = git(repo, "log", "--first-parent", f"-n{n + 1}", "--format=%H%x00%P%x00%at%x00%B%x1e",
+def list_commits(repo: Path, n: int, mode: str = "first-parent") -> list[Commit]:
+    """Les n commits les plus récents, du plus ancien au plus récent.
+
+    mode "first-parent" : la chaîne principale (merges compris, comparés à leur
+      premier parent) ; commits consécutifs.
+    mode "no-merges" : tous les commits ordinaires, y compris ceux des branches
+      fusionnées (un merge est ainsi DÉCOMPOSÉ en ses commits) ; chacun est
+      comparé à son propre parent.
+    Un commit dont le parent est hors de l'historique récupéré (clone
+    superficiel) est écarté."""
+    sel = ["--first-parent"] if mode == "first-parent" else ["--no-merges", "--topo-order"]
+    raw = git(repo, "log", *sel, f"-n{n + 1}", "--format=%H%x00%P%x00%at%x00%B%x1e",
               "HEAD").decode("utf-8", "replace")
     commits = []
     for rec in raw.split("\x1e"):
@@ -169,8 +177,26 @@ class TreeMirror:
         shutil.rmtree(self.root, ignore_errors=True)
 
 
-def build_history(repo: Path, out_dir: Path, n: int = 150) -> list[dict]:
-    """Rejoue les n derniers commits et enregistre les nœuds touchés."""
+def text_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def load_text_store(repo_dir: Path) -> dict[str, str]:
+    store = {}
+    path = repo_dir / "texts_store.jsonl"
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            h, t = json.loads(line)
+            store[h] = t
+    return store
+
+
+def build_history(repo: Path, out_dir: Path, n: int = 150, mode: str = "first-parent") -> list[dict]:
+    """Rejoue les n derniers commits et enregistre les nœuds touchés.
+
+    Pour chaque commit, `parent_texts` (nœud → hash) décrit l'état AVANT le
+    commit : c'est la banque mémoire « locale » de ce commit. Les textes sont
+    stockés une seule fois dans texts_store.jsonl (hash → texte)."""
     import torch  # noqa: F401  (features en dépend)
 
     from .features import graph_to_heterodata
@@ -178,27 +204,37 @@ def build_history(repo: Path, out_dir: Path, n: int = 150) -> list[dict]:
     from .inject import changed_nodes, node_texts
 
     logging.disable(logging.WARNING)
-    commits = list_commits(repo, n)
+    commits = list_commits(repo, n, mode)
     dest = out_dir / repo.name
     dest.mkdir(parents=True, exist_ok=True)
     if not commits:
         return []
     mirror = TreeMirror(repo, out_dir / "_work" / repo.name)
     records = []
+    store: dict[str, str] = {}
+
+    def index(texts: dict[str, str]) -> dict[str, str]:
+        out = {}
+        for node, t in texts.items():
+            h = text_hash(t)
+            store.setdefault(h, t)
+            out[node] = h
+        return out
+
+    state = None  # SHA dont la copie de travail reflète l'état
     try:
-        mirror.sync(commits[0].parents[0])
-        graph = graph_from_repo(mirror.root)
-        data = graph_to_heterodata(graph, mirror.root)
-        texts = node_texts(graph, mirror.root)
-        # État de départ : base de la banque mémoire « locale »
-        (dest / "base_texts.json").write_text(json.dumps(texts, ensure_ascii=False),
-                                              encoding="utf-8")
-        (dest / "base.json").write_text(json.dumps({"sha": commits[0].parents[0]}),
-                                        encoding="utf-8")
         for c in commits:
+            if state != c.parents[0]:
+                # Commit non consécutif (branche) : on recharge l'état de SON parent
+                mirror.sync(c.parents[0])
+                graph = graph_from_repo(mirror.root)
+                data = graph_to_heterodata(graph, mirror.root)
+                texts = node_texts(graph, mirror.root)
+            parent_index = index(texts)
             files = mirror.sync(c.sha)
             rec = {"sha": c.sha, "parent": c.parents[0], "date": c.date, "message": c.message,
-                   "is_merge": len(c.parents) > 1, "files": files}
+                   "is_merge": len(c.parents) > 1, "files": files,
+                   "parent_texts": parent_index}
             if len(files) > MAX_FILES_PER_COMMIT:
                 rec["skipped"] = "trop de fichiers"
             new_graph = graph_from_repo(mirror.root)
@@ -215,11 +251,16 @@ def build_history(repo: Path, out_dir: Path, n: int = 150) -> list[dict]:
             # L'état après ce commit devient l'état avant le suivant
             graph, data = new_graph, new_data
             texts = node_texts(graph, mirror.root)
+            state = c.sha
     finally:
         mirror.close()
     with open(dest / "commits.jsonl", "w", encoding="utf-8") as fh:
         for rec in records:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    with open(dest / "texts_store.jsonl", "w", encoding="utf-8") as fh:
+        for h, t in store.items():
+            fh.write(json.dumps([h, t], ensure_ascii=False) + "\n")
+    (dest / "meta.json").write_text(json.dumps({"mode": mode, "n": n}), encoding="utf-8")
     return records
 
 
@@ -229,9 +270,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("out_dir", type=Path)
     parser.add_argument("--repos", nargs="+", required=True)
     parser.add_argument("-n", type=int, default=150, help="commits récents par dépôt")
+    parser.add_argument("--mode", choices=["first-parent", "no-merges"], default="first-parent")
     args = parser.parse_args(argv)
     for name in args.repos:
-        recs = build_history(args.repos_dir / name, args.out_dir, args.n)
+        recs = build_history(args.repos_dir / name, args.out_dir, args.n, args.mode)
         n_changed = sum(1 for r in recs if r.get("texts"))
         print(json.dumps({"repo": name, "commits": len(recs), "with_changes": n_changed}),
               flush=True)

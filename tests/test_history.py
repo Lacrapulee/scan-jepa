@@ -85,15 +85,66 @@ def test_triage_scores_real_commits(repo, tmp_path):
     from scan_jepa.triage_eval import report, score_history, thresholds
     build_history(repo, tmp_path / "hist", n=10)
     rows = score_history(tmp_path / "hist", HashRepr(), device=torch.device("cpu"))
-    assert len(rows) == 2 and all(0 <= r["score"] <= 1 for r in rows)
-    injected = [{"malicious": True, "s": v} for v in (0.9, 0.8, 0.7, 0.6, 0.5)] + \
-               [{"malicious": False, "s": 0.1}]
-    assert thresholds(injected, "s", (0.8,))[0.8] == 0.6  # 4 sur 5 attrapés
+    assert len(rows) == 2
+    # Commit « Log the value » : une seule ligne ajoutée, print(y)
+    assert rows[0]["n_windows"] == 1 and 0 < rows[0]["dists"][0] <= 1
+    injected = [{"malicious": True, "raw": v} for v in (0.9, 0.8, 0.7, 0.6, 0.5)] + \
+               [{"malicious": False, "raw": 0.1}]
+    assert thresholds(injected, "raw", (0.8,))[0.8] == 0.6  # 4 sur 5 attrapés
     for r in rows:
-        r["score"] = 0.65
-    rep = report(rows, injected, col="s")
-    assert rep["groups"]["tous"]["fp@80"] == 1.0
-    assert rep["groups"]["anodins injectés"]["fp@80"] == 0.0
+        r["raw"] = 0.65
+    rep = report(rows, injected, cols=("raw",))
+    assert rep["groups"]["tous"]["raw@80"] == 1.0
+    assert rep["groups"]["anodins injectés"]["raw@80"] == 0.0
+
+
+def test_calibration_penalizes_size():
+    """À nouveauté maximale égale, un commit qui touche plus de lignes est
+    moins suspect (son max élevé est attendu par le seul effet du nombre)."""
+    from scan_jepa.triage_eval import calibrated
+    null = sorted([i / 100 for i in range(100)])
+    small = calibrated([0.95], null)
+    big = calibrated([0.95] + [0.1] * 99, null)
+    assert small > big > 0
+    assert calibrated([0.999], null) > small  # plus nouveau → plus suspect
+
+
+def test_size_calibration_compares_to_same_size_commits():
+    from scan_jepa.triage_eval import add_scores, size_bucket, size_nulls
+    assert [size_bucket(n) for n in (1, 2, 3, 4, 7, 8)] == [0, 1, 1, 2, 2, 3]
+    # Commits sains : les petits ont un max bas, les gros un max haut
+    calib = [{"repo": "r", "n_windows": 1, "dists": [0.1 + i / 1000]} for i in range(40)] + \
+            [{"repo": "r", "n_windows": 200, "dists": [0.6 + i / 1000] * 200} for i in range(40)]
+    snulls = size_nulls(calib)
+    rows = [{"repo": "r", "n_windows": 1, "dists": [0.5]},
+            {"repo": "r", "n_windows": 200, "dists": [0.5] * 200}]
+    add_scores(rows, {}, snulls)
+    assert rows[0]["size"] == 1.0 and rows[1]["size"] == 0.0  # même brut, verdicts opposés
+
+
+def test_doc_lines_are_not_code_windows():
+    from scan_jepa.triage_eval import touched
+    texts = {"README.md": ["Intro", "Intro\nNew paragraph"],
+             "m.py::f": ["a = 1", "a = 1\nos.system(x)"]}
+    assert touched(texts) == ["os.system(x)"]
+
+
+def test_no_merges_mode_decomposes_branches(repo, tmp_path):
+    _git(repo, "checkout", "-q", "-b", "feature", "HEAD~1")
+    _commit(repo, {"m.py": "def f(x):\n    y = x + 2\n    print(y)\n    return y\n"},
+            "Feature tweak")
+    _git(repo, "checkout", "-q", "-")
+    _git(repo, "merge", "-q", "--no-ff", "--no-edit", "feature")
+    msgs = [c.message for c in list_commits(repo, 10, mode="no-merges")]
+    assert "Feature tweak" in msgs and not any(m.startswith("Merge") for m in msgs)
+    recs = build_history(repo, tmp_path / "nm", n=10, mode="no-merges")
+    tweak = next(r for r in recs if r["message"] == "Feature tweak")
+    # Comparé à SON parent (branche), pas à la branche principale
+    before, after = tweak["texts"]["m.py::f"]
+    assert "x + 1" in before and "x + 2" in after
+    from scan_jepa.history import load_text_store
+    store = load_text_store(tmp_path / "nm" / "toy")
+    assert store[tweak["parent_texts"]["m.py::f"]] == before
 
 
 def test_mirror_reflects_tree_without_checkout(repo, tmp_path):
