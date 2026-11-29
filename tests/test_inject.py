@@ -114,6 +114,22 @@ def test_evaluate_end_to_end(cases, tmp_path):
     assert len(rows) == len(metas) + 1 and "nan" not in "".join(rows)
 
 
+def test_delta_score_is_zero_without_change(cases):
+    """Même graphe avant/après : le surcroît de surprise doit être nul."""
+    from scan_jepa.evaluate import jepa_delta_score, reference_stats
+    from scan_jepa.features import NODE_TYPES, feature_dim
+    from scan_jepa.jepa import GraphJEPA
+    from scan_jepa.train import GraphItem
+    out, _ = cases
+    clean = torch.load(out / MINI_REPO.name / "clean.pt", weights_only=False)
+    model = GraphJEPA({t: feature_dim(t) for t in NODE_TYPES}, list(clean.edge_types),
+                      16, 1).eval()
+    g = GraphItem(clean, torch.device("cpu"))
+    changed = {"Function": [0, 3, 5], "File": [2]}
+    stats = reference_stats(model, g, rounds=2)
+    assert abs(jepa_delta_score(model, g, clean, g, clean, changed, stats)) < 1e-5
+
+
 def test_injection_never_executes_anything(tmp_path, monkeypatch):
     def boom(*a, **k):
         raise AssertionError("exécution interdite pendant l'injection")

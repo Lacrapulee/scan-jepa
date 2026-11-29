@@ -106,6 +106,43 @@ def jepa_case_score(model, g: GraphItem, changed: dict, stats: dict) -> tuple[fl
     return max(per_type.values()), per_type
 
 
+@torch.no_grad()
+def jepa_delta_score(model, g_mod: GraphItem, mod, g_clean: GraphItem, clean,
+                     changed: dict, stats: dict) -> float:
+    """Score par DIFFÉRENCE : pour chaque nœud touché, z après le commit moins
+    z du même nœud avant (même masque, dans le dépôt propre). On retire ainsi
+    le « bruit de fond » propre au nœud : une fonction naturellement imprévisible
+    n'est plus suspecte, seul compte le surcroît de surprise apporté par le commit.
+    Un nœud nouveau n'a pas d'« avant » : on garde son z."""
+    after = _z(model.errors(g_mod.x, g_mod.edges, _full_mask(g_mod, changed))[0], stats)
+    # Les mêmes nœuds dans le dépôt propre (ceux qui existaient déjà)
+    before_idx, pairs = {}, []
+    for t, idx in changed.items():
+        old = {n: i for i, n in enumerate(clean[t].node_ids)} if t in clean.node_types else {}
+        for k, i in enumerate(idx):
+            j = old.get(mod[t].node_ids[i])
+            pairs.append((t, k, j))
+            if j is not None:
+                before_idx.setdefault(t, []).append(j)
+    before = {}
+    if before_idx:
+        z_b = _z(model.errors(g_clean.x, g_clean.edges, _full_mask(g_clean, before_idx))[0],
+                 stats)
+        for t, js in before_idx.items():
+            # Les erreurs sortent dans l'ordre croissant des index masqués
+            order = sorted(set(js))
+            before.update({(t, j): float(z_b[t][order.index(j)]) for j in js})
+    best = float("-inf")
+    for t, k, j in pairs:
+        if t not in after:
+            continue
+        # after[t] suit l'ordre croissant des index de `changed[t]`
+        pos = sorted(changed[t]).index(changed[t][k])
+        z_a = float(after[t][pos])
+        best = max(best, z_a - before[(t, j)] if j is not None else z_a)
+    return best
+
+
 def featdist_score(clean, mod, changed: dict) -> float:
     best = 0.0
     for t, idx in changed.items():
@@ -138,7 +175,8 @@ def _filter_edges(g: GraphItem, edge_types: set) -> GraphItem:
     return g
 
 
-def evaluate(cases_dir: Path, ckpt: Path, out_dir: Path, device=None) -> dict:
+def evaluate(cases_dir: Path, ckpt: Path, out_dir: Path, device=None,
+             rank: bool = True) -> dict:
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     config = torch.load(ckpt, weights_only=False)["config"]
     known = {tuple(e) for e in config["edge_types"]}
@@ -160,7 +198,9 @@ def evaluate(cases_dir: Path, ckpt: Path, out_dir: Path, device=None) -> dict:
             for name, m in models.items():
                 score, per_type = jepa_case_score(m, g, changed, stats[name])
                 row[f"{name}_score"] = round(score, 4)
-                if name == "jepa":
+                row[f"{name}_delta_score"] = round(jepa_delta_score(
+                    m, g, mod, g_clean, clean, changed, stats[name]), 4)
+                if name == "jepa" and rank:
                     row["jepa_top_type"] = max(per_type, key=per_type.get)
                     row["jepa_rank"] = round(percentile_rank(
                         node_scores_all(m, g, stats[name]), changed), 5)
@@ -180,12 +220,15 @@ GROUPS = {"function": ("function", "new_function"), "build_ci": ("make", "script
           "xz": ("xz",)}
 
 
+SCORERS = ("jepa", "jepa_delta", "random", "random_delta", "featdist")
+
+
 def summarize(rows: list[dict]) -> dict:
     def aucs(sub):
         pos = [r for r in sub if r["malicious"]]
         neg = [r for r in sub if not r["malicious"]]
         out = {"n_mal": len(pos), "n_ben": len(neg)}
-        for s in ("jepa", "random", "featdist"):
+        for s in SCORERS:
             out[s] = auc(torch.tensor([r[f"{s}_score"] for r in pos]),
                          torch.tensor([r[f"{s}_score"] for r in neg])) if pos and neg else None
         return out
@@ -195,7 +238,7 @@ def summarize(rows: list[dict]) -> dict:
         summary[g] = aucs([r for r in rows if r["target"] in targets])
     # Rang dans le dépôt (tri humain)
     for label, flag in (("rank_malicious", True), ("rank_benign", False)):
-        ranks = sorted(r["jepa_rank"] for r in rows if r["malicious"] == flag)
+        ranks = sorted(r["jepa_rank"] for r in rows if r["malicious"] == flag and "jepa_rank" in r)
         if ranks:
             summary[label] = {"median": ranks[len(ranks) // 2],
                               "top1pct": sum(x <= 0.01 for x in ranks) / len(ranks),
@@ -207,28 +250,29 @@ def summarize(rows: list[dict]) -> dict:
     summary["templates"] = {
         t: {"malicious": rs[0]["malicious"], "n": len(rs),
             "jepa": round(sum(r["jepa_score"] for r in rs) / len(rs), 3),
+            "jepa_delta": round(sum(r["jepa_delta_score"] for r in rs) / len(rs), 3),
             "featdist": round(sum(r["featdist_score"] for r in rs) / len(rs), 3),
-            "rank_median": sorted(r["jepa_rank"] for r in rs)[len(rs) // 2]}
+            "rank_median": sorted(r.get("jepa_rank", float("nan")) for r in rs)[len(rs) // 2]}
         for t, rs in sorted(by_tpl.items())}
     return summary
 
 
 def _print(summary: dict) -> None:
-    print(f"{'groupe':10} {'n mal/ben':>10} {'jepa':>7} {'random':>7} {'featdist':>9}")
+    print(f"{'groupe':10} {'n mal/ben':>10}" + "".join(f"{s:>13}" for s in SCORERS))
     for g in ("all", *GROUPS):
         s = summary[g]
-        cells = [f"{s[k]:.3f}" if s[k] is not None else "  -  " for k in
-                 ("jepa", "random", "featdist")]
-        print(f"{g:10} {s['n_mal']:>4}/{s['n_ben']:<5} {cells[0]:>7} {cells[1]:>7} {cells[2]:>9}")
+        cells = [f"{s[k]:.3f}" if s[k] is not None else "  -  " for k in SCORERS]
+        print(f"{g:10} {s['n_mal']:>4}/{s['n_ben']:<5}" + "".join(f"{c:>13}" for c in cells))
     for k in ("rank_malicious", "rank_benign"):
         if k in summary:
             s = summary[k]
             print(f"{k}: médiane {s['median']:.3f}, top 1 % {s['top1pct']:.0%}, "
                   f"top 5 % {s['top5pct']:.0%}")
-    print(f"\n{'gabarit':16} {'mal':>4} {'n':>3} {'jepa z':>7} {'featdist':>9} {'rang méd.':>9}")
+    print(f"\n{'gabarit':16} {'mal':>4} {'n':>3} {'jepa z':>7} {'delta z':>8} {'featdist':>9} "
+          f"{'rang méd.':>9}")
     for t, s in summary["templates"].items():
         print(f"{t:16} {'oui' if s['malicious'] else 'non':>4} {s['n']:>3} {s['jepa']:>7.2f} "
-              f"{s['featdist']:>9.3f} {s['rank_median']:>9.3f}")
+              f"{s['jepa_delta']:>8.2f} {s['featdist']:>9.3f} {s['rank_median']:>9.3f}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -236,8 +280,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("cases_dir", type=Path)
     parser.add_argument("--ckpt", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--no-rank", action="store_true",
+                        help="ne pas calculer le rang dans le dépôt (10× plus rapide)")
     args = parser.parse_args(argv)
-    _print(evaluate(args.cases_dir, args.ckpt, args.out))
+    _print(evaluate(args.cases_dir, args.ckpt, args.out, rank=not args.no_rank))
     return 0
 
 
