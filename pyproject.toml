@@ -22,6 +22,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+# Étapes 4 et 6. PyTorch CUDA s'installe depuis l'index dédié, par exemple :
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+ml = ["torch>=2.4", "torch_geometric>=2.6", "wandb>=0.18"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -6,3 +6,7 @@ __pycache__/
 out/
 CLAUDE.md
 repos/
+data/
+runs/
+.wandb
+wandb/
