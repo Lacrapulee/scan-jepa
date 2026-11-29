@@ -65,7 +65,12 @@ def test_case_files_are_saved(cases):
     saved = json.loads((out / repo / "cases.json").read_text(encoding="utf-8"))
     assert len(saved) == len(metas)
     first = torch.load(out / repo / f"{saved[0]['case']}.pt", weights_only=False)
-    assert set(first) == {"data", "changed"}
+    assert set(first) == {"data", "changed", "texts"}
+    # Le texte « après » d'une injection dans une fonction contient la charge
+    fn = next(m for m in saved if m["template"] == "fn_exec")
+    case = torch.load(out / repo / f"{fn['case']}.pt", weights_only=False)
+    before, after = case["texts"][fn["site"]]
+    assert "203.0.113.7" in after and "203.0.113.7" not in before
     assert not (out / "_work" / repo).exists()  # copie de travail supprimée
 
 
@@ -128,6 +133,18 @@ def test_delta_score_is_zero_without_change(cases):
     changed = {"Function": [0, 3, 5], "File": [2]}
     stats = reference_stats(model, g, rounds=2)
     assert abs(jepa_delta_score(model, g, clean, g, clean, changed, stats)) < 1e-5
+
+
+def test_sensitivity_hash_scores(cases):
+    """Une injection dans une fonction déplace sa représentation (distance > 0),
+    et le résumé couvre les groupes attendus."""
+    from scan_jepa.sensitivity import HashRepr, case_scores, summarize
+    out, _ = cases
+    rows = case_scores(out, [HashRepr()])
+    fn = [r for r in rows if r["template"] == "fn_exec"]
+    assert fn and all(r["hash"] > 0 for r in fn)
+    summary = summarize(rows, ["hash"])
+    assert {"all", "function", "build_ci", "xz"} <= set(summary)
 
 
 def test_injection_never_executes_anything(tmp_path, monkeypatch):

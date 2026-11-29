@@ -451,6 +451,19 @@ def changed_nodes(clean, modified) -> dict[str, list[int]]:
     return out
 
 
+TEXT_KINDS = ("Function", "BuildStep", "File")
+
+
+def node_texts(graph, root: Path, ids=None) -> dict[str, str]:
+    """Texte de contenu (celui dont on fait l'embedding) des nœuds Function,
+    BuildStep et File ; `ids` restreint à certains nœuds."""
+    from .features import _content_text, _SourceCache
+    cache = _SourceCache(root)
+    nodes = ids if ids is not None else list(graph.nodes)
+    return {n: _content_text(n, graph.nodes[n], cache) for n in nodes
+            if graph.nodes[n]["kind"] in TEXT_KINDS}
+
+
 def _parse_errors(graph) -> int:
     return sum(1 for _, d in graph.nodes(data=True)
                if d["kind"] == "File" and d.get("parse_error"))
@@ -475,6 +488,9 @@ def build_cases(source: Path, out_dir: Path, sites_per_template: int = 4, seed: 
     clean = graph_to_heterodata(graph, work.root)
     clean.repo = repo
     torch.save(clean, case_dir / "clean.pt")
+    clean_texts = node_texts(graph, work.root)
+    (case_dir / "clean_texts.json").write_text(json.dumps(clean_texts, ensure_ascii=False),
+                                               encoding="utf-8")
     base_errors = _parse_errors(graph)
     # Contrôle : ré-extraire sans modification ne doit rien changer
     again = graph_to_heterodata(graph_from_repo(work.root), work.root)
@@ -504,14 +520,19 @@ def build_cases(source: Path, out_dir: Path, sites_per_template: int = 4, seed: 
                 if _parse_errors(mgraph) > base_errors:
                     continue  # injection syntaxiquement cassée : on ne mesure pas le parseur
                 mod = graph_to_heterodata(mgraph, work.root)
+                changed = changed_nodes(clean, mod)
+                changed_ids = [mod[t].node_ids[i] for t, v in changed.items() for i in v]
+                # Texte APRÈS modification (à lire avant de restaurer la copie)
+                texts_after = node_texts(mgraph, work.root, changed_ids)
             finally:
                 work.restore()
-            changed = changed_nodes(clean, mod)
             if not changed:
                 continue
             case_id = f"{tpl.name}__{n_ok}"
             mod.repo = repo
-            torch.save({"data": mod, "changed": changed}, case_dir / f"{case_id}.pt")
+            texts = {n: [clean_texts.get(n), t] for n, t in texts_after.items()}
+            torch.save({"data": mod, "changed": changed, "texts": texts},
+                       case_dir / f"{case_id}.pt")
             meta = {"repo": repo, "case": case_id, "template": tpl.name, "family": tpl.family,
                     "malicious": tpl.malicious, "target": tpl.target,
                     "site": site.get("node") or site.get("file"),
