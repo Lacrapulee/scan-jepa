@@ -191,13 +191,19 @@ def load_text_store(repo_dir: Path) -> dict[str, str]:
     return store
 
 
-def build_history(repo: Path, out_dir: Path, n: int = 150, mode: str = "first-parent") -> list[dict]:
+def build_history(repo: Path, out_dir: Path, n: int = 150, mode: str = "first-parent",
+                  snapshot_every: int = 0) -> list[dict]:
     """Rejoue les n derniers commits et enregistre les nœuds touchés.
 
     Pour chaque commit, `parent_texts` (nœud → hash) décrit l'état AVANT le
     commit : c'est la banque mémoire « locale » de ce commit. Les textes sont
-    stockés une seule fois dans texts_store.jsonl (hash → texte)."""
-    import torch  # noqa: F401  (features en dépend)
+    stockés une seule fois dans texts_store.jsonl (hash → texte).
+
+    snapshot_every > 0 : tous les N commits, le HeteroData de l'état parent est
+    sauvegardé (snapshots/<sha>.pt) ; chaque commit référence l'instantané le
+    plus récent (`snapshot`), qui donne la structure du graphe de contexte.
+    N = 1 : structure exacte pour chaque commit (validation)."""
+    import torch
 
     from .features import graph_to_heterodata
     from .graph import graph_from_repo
@@ -222,8 +228,10 @@ def build_history(repo: Path, out_dir: Path, n: int = 150, mode: str = "first-pa
         return out
 
     state = None  # SHA dont la copie de travail reflète l'état
+    snapshot = None
+    snap_dir = dest / "snapshots"
     try:
-        for c in commits:
+        for i, c in enumerate(commits):
             if state != c.parents[0]:
                 # Commit non consécutif (branche) : on recharge l'état de SON parent
                 mirror.sync(c.parents[0])
@@ -231,10 +239,14 @@ def build_history(repo: Path, out_dir: Path, n: int = 150, mode: str = "first-pa
                 data = graph_to_heterodata(graph, mirror.root)
                 texts = node_texts(graph, mirror.root)
             parent_index = index(texts)
+            if snapshot_every and i % snapshot_every == 0:
+                snap_dir.mkdir(exist_ok=True)
+                torch.save(data, snap_dir / f"{c.parents[0]}.pt")
+                snapshot = c.parents[0]
             files = mirror.sync(c.sha)
             rec = {"sha": c.sha, "parent": c.parents[0], "date": c.date, "message": c.message,
                    "is_merge": len(c.parents) > 1, "files": files,
-                   "parent_texts": parent_index}
+                   "parent_texts": parent_index, "snapshot": snapshot}
             if len(files) > MAX_FILES_PER_COMMIT:
                 rec["skipped"] = "trop de fichiers"
             new_graph = graph_from_repo(mirror.root)
@@ -271,9 +283,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repos", nargs="+", required=True)
     parser.add_argument("-n", type=int, default=150, help="commits récents par dépôt")
     parser.add_argument("--mode", choices=["first-parent", "no-merges"], default="first-parent")
+    parser.add_argument("--snapshot-every", type=int, default=0)
     args = parser.parse_args(argv)
     for name in args.repos:
-        recs = build_history(args.repos_dir / name, args.out_dir, args.n, args.mode)
+        recs = build_history(args.repos_dir / name, args.out_dir, args.n, args.mode,
+                             args.snapshot_every)
         n_changed = sum(1 for r in recs if r.get("texts"))
         print(json.dumps({"repo": name, "commits": len(recs), "with_changes": n_changed}),
               flush=True)

@@ -73,6 +73,20 @@ def test_history_records_changed_nodes_and_texts(repo, tmp_path):
     assert not (out / "_work" / "toy").exists()
 
 
+def test_snapshots_give_parent_structure(repo, tmp_path):
+    import torch
+    recs = build_history(repo, tmp_path / "hist", n=10, snapshot_every=1)
+    for r in recs:
+        snap = torch.load(tmp_path / "hist" / "toy" / "snapshots" / f"{r['snapshot']}.pt",
+                          weights_only=False)
+        assert r["snapshot"] == r["parent"]
+        # La fonction g n'existe pas encore dans le parent du commit « Add g »
+        if r["message"] == "Add g":
+            assert "n.py::g" not in snap["Function"].node_ids
+    recs = build_history(repo, tmp_path / "h2", n=10, snapshot_every=5)
+    assert {r["snapshot"] for r in recs} == {recs[0]["parent"]}
+
+
 def test_history_never_runs_hooks_or_filters(repo, tmp_path):
     build_history(repo, tmp_path / "hist", n=10)
     assert not (tmp_path / "PWNED").exists()

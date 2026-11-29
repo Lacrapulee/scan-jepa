@@ -32,6 +32,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["tests"]  # utilitaires partagés entre fichiers de test
 # SÉCURITÉ : nos tests sont tous directement dans tests/. On interdit à pytest de
 # descendre dans les sous-dossiers : un dépôt analysé déposé là (fixtures ou vrai
 # dépôt) contient souvent des test_*.py que pytest importerait, donc EXÉCUTERAIT.
