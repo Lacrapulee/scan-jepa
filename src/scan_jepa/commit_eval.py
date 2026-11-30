@@ -32,7 +32,7 @@ from pathlib import Path
 import torch
 
 from .commit_dataset import Snapshot, commit_windows, sample_fields
-from .commit_jepa import CommitJEPA, CommitSet, PYRAMID, distances, to_device
+from .commit_jepa import CommitSet, PYRAMID, distances, to_device
 from .history import load_text_store
 from .triage_eval import (
     add_scores, null_distributions, report, score_history, score_injected, size_nulls,
@@ -89,24 +89,38 @@ def build_injected(cases_dir: Path, out_dir: Path, embedder, seed: int = 0) -> d
 # --------------------------------------------------------------------------- scores JEPA
 
 @torch.no_grad()
-def jepa_scores(model, cset: CommitSet, max_nodes: int, device, batch_size: int = 8):
-    """{(dépôt, sha): {"jepa": [distances], "jlocal": [distances]}}."""
+def jepa_scores(model, cset: CommitSet, max_nodes: int, device, batch_size: int = 8,
+                centers: torch.Tensor | None = None, head=None):
+    """{(dépôt, sha): {score: [valeur par fenêtre]}}.
+
+    jepa   : distance à la meilleure hypothèse (contexte complet) ;
+    jlocal : idem, pyramide limitée au niveau 0 ;
+    jrel   : jepa moins la distance à la référence sans contexte (k-means) :
+             la part de surprise due AU CONTEXTE (piste B, variante 1) ;
+    jz     : écart en sigmas à l'erreur attendue ici (piste B, variante 2)."""
+    from .commit_norm import zscore
     model.eval()
     items = sorted(cset.items, key=lambda it: (it[0], cset.sample(it)[1]["snapshot"]))
-    out = defaultdict(lambda: {"jepa": [], "jlocal": []})
+    out = defaultdict(lambda: defaultdict(list))
     for i in range(0, len(items), batch_size):
         b = to_device(cset.batch(items[i:i + batch_size], max_nodes), device)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            full = model(b)
+            full, feat = model(b, return_feat=True)
             local = model(b, torch.zeros_like(b["scale"]))
-        d_full = distances(full, b["target"]).min(1).values.tolist()
-        d_local = distances(local, b["target"]).min(1).values.tolist()
-        for (item, _), df, dl in zip(b["ref"], d_full, d_local):
+        d = distances(full, b["target"]).min(1).values
+        cols = {"jepa": d, "jlocal": distances(local, b["target"]).min(1).values}
+        if centers is not None:
+            base = distances(centers.to(device)[b["scale"]], b["target"]).min(1).values
+            cols["jrel"] = d - base
+        if head is not None:
+            cols["jz"] = zscore(d, *head(feat))
+        cols = {k: v.float().tolist() for k, v in cols.items()}
+        for w, (item, _) in enumerate(b["ref"]):
             repo, smp = cset.sample(item)
             key = _key(repo["name"], smp["sha"])
-            out[key]["jepa"].append(round(df, 5))
-            out[key]["jlocal"].append(round(dl, 5))
-    return out
+            for k, v in cols.items():
+                out[key][k].append(round(v[w], 5))
+    return {k: dict(v) for k, v in out.items()}
 
 
 def merge_rows(pc_rows: list[dict], jscores: dict, key_field: str) -> list[dict]:
@@ -120,10 +134,11 @@ def merge_rows(pc_rows: list[dict], jscores: dict, key_field: str) -> list[dict]
     return rows
 
 
-def score_columns(calib: list[dict], evals: list[dict], injected: list[dict]) -> None:
+def score_columns(calib: list[dict], evals: list[dict], injected: list[dict],
+                  scorers=SCORERS) -> None:
     """Pour chaque méthode : score brut et calibré par la taille (rangs parmi les
-    commits sains anciens de même taille). Puis le combiné."""
-    for name in SCORERS:
+    commits sains anciens de même taille). Puis les combinés avec PatchCore."""
+    for name in scorers:
         def view(rows):
             return [{**r, "dists": r[name]} for r in rows]
         c, e, j = view(calib), view(evals), view(injected)
@@ -135,6 +150,9 @@ def score_columns(calib: list[dict], evals: list[dict], injected: list[dict]) ->
                 b[f"{name}_raw"], b[f"{name}_size"] = a["raw"], a["size"]
     for r in evals + injected:
         r["combo_size"] = max(r["pc_size"], r["jepa_size"])
+        for name in scorers:
+            if name not in ("pc", "jepa", "jlocal"):
+                r[f"combo_{name}_size"] = max(r["pc_size"], r[f"{name}_size"])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -145,6 +163,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--injected", type=Path, default=Path("data/injected"))
     p.add_argument("--injected-ds", type=Path, default=Path("data/commit_ds/injected"))
     p.add_argument("--out", type=Path, default=Path("runs/cjepa_eval"))
+    p.add_argument("--err-head", type=Path, default=None,
+                   help="tête d'erreur attendue (commit_norm) ; par défaut à côté du ckpt")
     args = p.parse_args(argv)
     # Console Windows (cp1252) : on force l'UTF-8 pour les accents et les flèches
     if hasattr(sys.stdout, "reconfigure"):
@@ -166,19 +186,28 @@ def main(argv: list[str] | None = None) -> int:
     embedder.cache.flush()
     print(f"PatchCore : {len(pc_hist)} commits, {len(pc_inj)} injectés", flush=True)
 
-    ckpt = torch.load(args.ckpt, weights_only=False)  # notre propre checkpoint
-    cfg = ckpt["config"]
-    model = CommitJEPA(cfg["hidden"], hypotheses=cfg["hypotheses"]).to(device)
-    model.load_state_dict(ckpt["model"])
-    max_nodes = 2 ** cfg["max_log2"]
-    j_hist = jepa_scores(model, CommitSet(args.val_ds), max_nodes, device)
-    j_inj = jepa_scores(model, CommitSet(args.injected_ds), max_nodes, device)
+    from .commit_norm import ErrorHead, load_model
+    model, ckpt = load_model(args.ckpt, device)
+    max_nodes = 2 ** ckpt["config"]["max_log2"]
+    head = None
+    head_path = args.err_head or args.ckpt.parent / "err_head.pt"
+    if head_path.exists():
+        h = torch.load(head_path, weights_only=True)
+        head = ErrorHead(h["hidden"]).to(device)
+        head.load_state_dict(h["head"])
+        head.eval()
+    kw = {"centers": ckpt.get("centers"), "head": head}
+    j_hist = jepa_scores(model, CommitSet(args.val_ds), max_nodes, device, **kw)
+    j_inj = jepa_scores(model, CommitSet(args.injected_ds), max_nodes, device, **kw)
 
     hist = merge_rows(pc_hist, j_hist, "sha")
     inj = merge_rows(pc_inj, j_inj, "case")
     calib, evals = split_by_time(hist)
-    score_columns(calib, evals, inj)
-    cols = ("pc_raw", "pc_size", "jepa_raw", "jepa_size", "jlocal_size", "combo_size")
+    scorers = [s for s in ("pc", "jepa", "jlocal", "jrel", "jz") if s in hist[0]]
+    score_columns(calib, evals, inj, scorers)
+    extra = [s for s in scorers if s not in ("pc", "jepa", "jlocal")]
+    cols = ("pc_raw", "pc_size", "jepa_size", *[f"{s}_size" for s in extra], "combo_size",
+            *[f"combo_{s}_size" for s in extra])
     rep = report(evals, inj, cols=cols)
 
     # AUC malveillant vs anodin injecté, et malveillant vs commits sains récents
@@ -194,7 +223,8 @@ def main(argv: list[str] | None = None) -> int:
     by_t = defaultdict(list)
     for r in inj:
         by_t[r["template"]].append(r)
-    rep["templates"] = {t: {c: sum(x[c] for x in rs) / len(rs) for c in ("pc_size", "jepa_size")}
+    tcols = ("pc_size", "jepa_size", *[f"{s}_size" for s in extra])
+    rep["templates"] = {t: {c: sum(x[c] for x in rs) / len(rs) for c in tcols}
                         for t, rs in sorted(by_t.items())}
     rep["counts"] = {"calibration": len(calib), "evaluation": len(evals),
                      "injected": len(inj), "malicious": sum(r["malicious"] for r in inj),
@@ -207,16 +237,16 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(rep["counts"]), flush=True)
     print("\nAUC (malveillants vs anodins injectés | vs commits réels récents)")
     for c in cols:
-        print(f"  {c:12} {rep['auc'][c]['vs_anodins']:.3f} | {rep['auc'][c]['vs_reels']:.3f}")
+        print(f"  {c:16} {rep['auc'][c]['vs_anodins']:.3f} | {rep['auc'][c]['vs_reels']:.3f}")
     print("\nFausses alertes à 90 % de détection (commits sains récents)")
-    print(f"{'groupe':30} {'n':>5}" + "".join(f" {c:>11}" for c in cols))
+    print(f"{'groupe':24} {'n':>4}" + "".join(f" {c[:15]:>15}" for c in cols))
     for g, s in rep["groups"].items():
         if g.startswith("dépôt"):
             continue
-        print(f"{g:30} {s['n']:>5}" + "".join(f" {s[c + '@90']:>11.1%}" for c in cols))
-    print("\nRang calibré moyen par modèle de backdoor (pc | jepa)")
+        print(f"{g[:24]:24} {s['n']:>4}" + "".join(f" {s[c + '@90']:>15.1%}" for c in cols))
+    print("\nRang calibré moyen par modèle de backdoor : " + " | ".join(tcols))
     for t, v in rep["templates"].items():
-        print(f"  {t:18} {v['pc_size']:.2f} | {v['jepa_size']:.2f}")
+        print(f"  {t:18} " + " | ".join(f"{x:.2f}" for x in v.values()))
     return 0
 
 

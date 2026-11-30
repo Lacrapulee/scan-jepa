@@ -244,9 +244,11 @@ class CommitJEPA(nn.Module):
         pooled = (cs[start[:, None] + lens] - cs[start][:, None]) / lens[..., None]
         return pooled + self.level.weight[None]
 
-    def forward(self, batch: dict, max_level: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(self, batch: dict, max_level: torch.Tensor | None = None,
+                return_feat: bool = False):
         """Hypothèses normalisées [W, M, 768]. max_level[w] : dernier niveau de
-        pyramide visible par la fenêtre w (None = tous)."""
+        pyramide visible par la fenêtre w (None = tous). return_feat : renvoie
+        aussi l'état du prédicteur [W, H] (pour la tête d'erreur attendue)."""
         h = self.encode(batch)
         pyr = self.pyramid(h, batch)[batch["win_sample"]]          # [W, L, H]
         q = h[batch["anchor"]] + self.query + self.win_scale(batch["scale"])
@@ -257,8 +259,9 @@ class CommitJEPA(nn.Module):
             mask = torch.cat([torch.zeros_like(max_level[:, None], dtype=torch.bool),
                               lv > max_level[:, None]], 1)
         out = self.predictor(seq, src_key_padding_mask=mask)[:, 0]
-        pred = self.head(self.out_norm(out)).view(-1, self.hypotheses, CODE_DIM)
-        return F.normalize(pred.float(), dim=-1)
+        feat = self.out_norm(out)
+        pred = F.normalize(self.head(feat).view(-1, self.hypotheses, CODE_DIM).float(), dim=-1)
+        return (pred, feat) if return_feat else pred
 
 
 def distances(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
