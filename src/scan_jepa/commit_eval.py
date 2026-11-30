@@ -89,26 +89,58 @@ def build_injected(cases_dir: Path, out_dir: Path, embedder, seed: int = 0) -> d
 # --------------------------------------------------------------------------- scores JEPA
 
 @torch.no_grad()
+def message_pool(cset: CommitSet) -> dict[str, list[torch.Tensor]]:
+    """Messages informatifs réels de chaque dépôt (pour habiller les cas injectés)."""
+    pool = defaultdict(list)
+    for item in cset.items:
+        m = cset.message(item)
+        if m is not None:
+            pool[cset.sample(item)[0]["name"]].append(m)
+    return pool
+
+
 def jepa_scores(model, cset: CommitSet, max_nodes: int, device, batch_size: int = 8,
-                centers: torch.Tensor | None = None, head=None):
+                centers: torch.Tensor | None = None, head=None,
+                pool: dict | None = None, swap: bool = False, seed: int = 0):
     """{(dépôt, sha): {score: [valeur par fenêtre]}}.
 
     jepa   : distance à la meilleure hypothèse (contexte complet) ;
     jlocal : idem, pyramide limitée au niveau 0 ;
     jrel   : jepa moins la distance à la référence sans contexte (k-means) :
              la part de surprise due AU CONTEXTE (piste B, variante 1) ;
-    jz     : écart en sigmas à l'erreur attendue ici (piste B, variante 2)."""
+    jz     : écart en sigmas à l'erreur attendue ici (piste B, variante 2) ;
+    jint   : (modèle à intention) distance AVEC le message moins distance SANS :
+             positif si le message rend le code moins attendu (piste A, 8c).
+
+    pool : messages tirés au hasard dans le dépôt (cas injectés, sans message) ;
+    swap : chaque commit reçoit le message d'un autre commit du même dépôt."""
     from .commit_norm import zscore
     model.eval()
+    rng = random.Random(seed)
     items = sorted(cset.items, key=lambda it: (it[0], cset.sample(it)[1]["snapshot"]))
+    own = message_pool(cset) if swap else None
     out = defaultdict(lambda: defaultdict(list))
     for i in range(0, len(items), batch_size):
-        b = to_device(cset.batch(items[i:i + batch_size], max_nodes), device)
+        chunk = items[i:i + batch_size]
+        msgs = None
+        if pool is not None or swap:
+            src = own if swap else pool
+            msgs = []
+            for it in chunk:
+                cands = src.get(cset.sample(it)[0]["name"], [])
+                mine = cset.message(it)
+                cands = [m for m in cands if mine is None or not torch.equal(m, mine)]
+                msgs.append(rng.choice(cands) if cands else None)
+        b = to_device(cset.batch(chunk, max_nodes, messages=msgs), device)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
             full, feat = model(b, return_feat=True)
             local = model(b, torch.zeros_like(b["scale"]))
+            nomsg = model(b, use_intent=False) if model.intent else None
         d = distances(full, b["target"]).min(1).values
         cols = {"jepa": d, "jlocal": distances(local, b["target"]).min(1).values}
+        if nomsg is not None:
+            # Sans message disponible, l'écart d'intention vaut 0 (aucune information)
+            cols["jint"] = d - distances(nomsg, b["target"]).min(1).values
         if centers is not None:
             base = distances(centers.to(device)[b["scale"]], b["target"]).min(1).values
             cols["jrel"] = d - base
@@ -197,13 +229,34 @@ def main(argv: list[str] | None = None) -> int:
         head.load_state_dict(h["head"])
         head.eval()
     kw = {"centers": ckpt.get("centers"), "head": head}
-    j_hist = jepa_scores(model, CommitSet(args.val_ds), max_nodes, device, **kw)
-    j_inj = jepa_scores(model, CommitSet(args.injected_ds), max_nodes, device, **kw)
+    vset = CommitSet(args.val_ds)
+    j_hist = jepa_scores(model, vset, max_nodes, device, **kw)
+    # Cas injectés : un vrai message du dépôt, tiré au hasard (attaquant qui se
+    # fond dans la masse) ; sans effet pour un modèle sans intention
+    pool = message_pool(vset) if model.intent else None
+    j_inj = jepa_scores(model, CommitSet(args.injected_ds), max_nodes, device, pool=pool, **kw)
 
     hist = merge_rows(pc_hist, j_hist, "sha")
     inj = merge_rows(pc_inj, j_inj, "case")
     calib, evals = split_by_time(hist)
-    scorers = [s for s in ("pc", "jepa", "jlocal", "jrel", "jz") if s in hist[0]]
+    swap_report = None
+    if model.intent:
+        # Test d'échange : mêmes commits sains, message d'un autre commit du dépôt.
+        # Le canal d'intention doit donner un score plus élevé au message échangé.
+        j_swap = jepa_scores(model, vset, max_nodes, device, swap=True, **kw)
+        own, swapped = [], []
+        for r in evals:
+            key = _key(r["repo"], r["sha"])
+            if key in j_swap and any(v != 0 for v in r["jint"]):
+                own.append(r["jint"])
+                swapped.append(j_swap[key]["jint"])
+        swap_report = {"n": len(own)}
+        for agg, f in (("max", max), ("moyenne", lambda v: sum(v) / len(v))):
+            a, b = [f(v) for v in swapped], [f(v) for v in own]
+            swap_report[agg] = sum((x > y) + 0.5 * (x == y) for x in a for y in b) / max(
+                1, len(a) * len(b))
+            swap_report[f"{agg}_paires"] = sum(x > y for x, y in zip(a, b)) / max(1, len(a))
+    scorers = [s for s in ("pc", "jepa", "jlocal", "jrel", "jz", "jint") if s in hist[0]]
     score_columns(calib, evals, inj, scorers)
     extra = [s for s in scorers if s not in ("pc", "jepa", "jlocal")]
     cols = ("pc_raw", "pc_size", "jepa_size", *[f"{s}_size" for s in extra], "combo_size",
@@ -229,12 +282,17 @@ def main(argv: list[str] | None = None) -> int:
     rep["counts"] = {"calibration": len(calib), "evaluation": len(evals),
                      "injected": len(inj), "malicious": sum(r["malicious"] for r in inj),
                      "pyramid": list(PYRAMID), "ckpt_step": ckpt["step"]}
+    if swap_report is not None:
+        rep["swap"] = swap_report
 
     args.out.mkdir(parents=True, exist_ok=True)
     for name, data in (("commits.json", evals), ("injected.json", inj), ("report.json", rep)):
         (args.out / name).write_text(json.dumps(data, indent=1, ensure_ascii=False, default=str),
                                      encoding="utf-8")
     print(json.dumps(rep["counts"]), flush=True)
+    if swap_report is not None:
+        print("\nTest d'échange de messages (commits sains récents, AUC échangé > le sien) :",
+              json.dumps(swap_report))
     print("\nAUC (malveillants vs anodins injectés | vs commits réels récents)")
     for c in cols:
         print(f"  {c:16} {rep['auc'][c]['vs_anodins']:.3f} | {rep['auc'][c]['vs_reels']:.3f}")

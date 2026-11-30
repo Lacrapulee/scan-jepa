@@ -48,7 +48,8 @@ def zscore(d: torch.Tensor, mu, log_sigma) -> torch.Tensor:
 def load_model(ckpt_path: Path, device):
     ckpt = torch.load(ckpt_path, weights_only=False)  # notre propre checkpoint
     cfg = ckpt["config"]
-    model = CommitJEPA(cfg["hidden"], hypotheses=cfg["hypotheses"]).to(device)
+    model = CommitJEPA(cfg["hidden"], hypotheses=cfg["hypotheses"],
+                       intent=cfg.get("intent", False)).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
     return model, ckpt

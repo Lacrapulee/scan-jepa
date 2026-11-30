@@ -92,3 +92,28 @@ def test_overfits_and_beats_context_free_baseline(cset):
 def test_window_subsampling(cset):
     b = cset.batch(cset.items, 4096, max_windows=1, rng=random.Random(0))
     assert len(b["target"]) == len(cset.items)
+
+
+def test_intent_token_changes_prediction_only_with_a_message(cset):
+    """Étape 8c : le message modifie la prédiction ; sans message (ou masqué),
+    on retrouve le jeton « pas d'intention »."""
+    torch.manual_seed(0)
+    model = CommitJEPA(hidden=32, gnn_layers=1, pred_layers=1, hypotheses=2, intent=True)
+    with torch.no_grad():
+        model.no_intent.normal_()
+    b = cset.batch(cset.items, 4096)
+    assert b["has_msg"].all()  # les deux messages du dépôt jouet sont informatifs
+    with_msg, without = model(b), model(b, use_intent=False)
+    assert not torch.allclose(with_msg, without)
+    none = cset.batch(cset.items, 4096, messages=[None] * len(cset.items))
+    assert not none["has_msg"].any()
+    assert torch.allclose(model(none), without, atol=1e-5)
+
+
+def test_validate_reports_intent_gains(cset):
+    from scan_jepa.commit_jepa import validate
+    model = CommitJEPA(hidden=32, gnn_layers=1, pred_layers=1, hypotheses=2, intent=True)
+    t, s = train_targets(cset)
+    out = validate(model, cset, cset.items, kmeans_baseline(t, s, 2), 4096,
+                   torch.device("cpu"))
+    assert {"val_nointent", "msg_gain", "swap_gain"} <= set(out)

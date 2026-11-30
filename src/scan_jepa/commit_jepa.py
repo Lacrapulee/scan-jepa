@@ -31,7 +31,7 @@ import json
 import math
 import random
 import time
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from pathlib import Path
 
 import torch
@@ -132,16 +132,30 @@ class CommitSet:
         r, i = item
         return self.repos[r], self.repos[r]["samples"][i]
 
+    def message(self, item) -> torch.Tensor | None:
+        """Embedding du message d'un exemple, ou None s'il n'est pas informatif."""
+        repo, smp = self.sample(item)
+        if not smp.get("informative"):
+            return None
+        return repo["messages"][smp["msg_index"]].float()
+
     def batch(self, items, max_nodes: int, max_windows: int | None = None,
-              rng: random.Random | None = None) -> dict:
-        """Assemble plusieurs exemples en un seul graphe (boules disjointes)."""
+              rng: random.Random | None = None, messages: list | None = None) -> dict:
+        """Assemble plusieurs exemples en un seul graphe (boules disjointes).
+
+        messages : remplace le message de chaque exemple (embedding ou None),
+        pour tester un message mensonger ou échangé ; par défaut le sien."""
         feats: dict[str, list] = {}
         edges, rels, ranks, node_sample = [], [], [], []
         ball_start, ball_size = [], []
         w_target, w_scale, w_anchor, w_sample, w_ref = [], [], [], [], []
+        msgs, has_msg = [], []
         n = 0
         for s, item in enumerate(items):
             repo, smp = self.sample(item)
+            m = self.message(item) if messages is None else messages[s]
+            has_msg.append(m is not None)
+            msgs.append(m if m is not None else torch.zeros(CODE_DIM))
             snap = self.store.get(repo["dir"] / f"snap_{smp['snapshot']}.pt")
             ball = make_ball(snap, smp["bfs"], max_nodes)
             for t, (sel, x) in ball["feats"].items():
@@ -173,6 +187,7 @@ class CommitSet:
             "target": F.normalize(torch.cat(w_target), dim=-1),
             "scale": torch.cat(w_scale), "anchor": torch.cat(w_anchor),
             "win_sample": torch.cat(w_sample), "ref": w_ref,
+            "msg": torch.stack(msgs), "has_msg": torch.tensor(has_msg),
         }
 
 
@@ -209,9 +224,15 @@ class RelLayer(nn.Module):
 
 class CommitJEPA(nn.Module):
     def __init__(self, hidden: int = 256, gnn_layers: int = 3, pred_layers: int = 2,
-                 hypotheses: int = 4, heads: int = 4):
+                 hypotheses: int = 4, heads: int = 4, intent: bool = False):
         super().__init__()
-        self.hidden, self.hypotheses = hidden, hypotheses
+        self.hidden, self.hypotheses, self.intent = hidden, hypotheses, intent
+        if intent:
+            # Étape 8c : l'intention déclarée (message du commit) devient un jeton du
+            # prédicteur ; un jeton appris « pas d'intention » la remplace quand le
+            # message est absent, non informatif ou masqué à l'entraînement.
+            self.msg_proj = nn.Sequential(nn.LayerNorm(CODE_DIM), nn.Linear(CODE_DIM, hidden))
+            self.no_intent = nn.Parameter(torch.zeros(hidden))
         self.proj = nn.ModuleDict({t: nn.Sequential(nn.LayerNorm(snap_dim(t)),
                                                     nn.Linear(snap_dim(t), hidden))
                                    for t in NODE_TYPES})
@@ -245,19 +266,30 @@ class CommitJEPA(nn.Module):
         return pooled + self.level.weight[None]
 
     def forward(self, batch: dict, max_level: torch.Tensor | None = None,
-                return_feat: bool = False):
+                return_feat: bool = False, use_intent=True):
         """Hypothèses normalisées [W, M, 768]. max_level[w] : dernier niveau de
         pyramide visible par la fenêtre w (None = tous). return_feat : renvoie
-        aussi l'état du prédicteur [W, H] (pour la tête d'erreur attendue)."""
+        aussi l'état du prédicteur [W, H] (pour la tête d'erreur attendue).
+        use_intent : booléen, ou masque [S] des exemples dont on montre le message."""
         h = self.encode(batch)
         pyr = self.pyramid(h, batch)[batch["win_sample"]]          # [W, L, H]
         q = h[batch["anchor"]] + self.query + self.win_scale(batch["scale"])
-        seq = torch.cat([q[:, None], pyr.to(q.dtype)], 1)
+        tokens = [q[:, None]]
+        if self.intent:
+            show = batch["has_msg"]
+            if isinstance(use_intent, torch.Tensor):
+                show = show & use_intent
+            elif not use_intent:
+                show = torch.zeros_like(show)
+            it = torch.where(show[:, None], self.msg_proj(batch["msg"].float()),
+                             self.no_intent[None].expand(len(show), -1))
+            tokens.append(it[batch["win_sample"]][:, None].to(q.dtype))
+        seq = torch.cat(tokens + [pyr.to(q.dtype)], 1)
         mask = None
         if max_level is not None:
             lv = torch.arange(len(PYRAMID), device=q.device)[None]
-            mask = torch.cat([torch.zeros_like(max_level[:, None], dtype=torch.bool),
-                              lv > max_level[:, None]], 1)
+            mask = torch.cat([torch.zeros(len(q), len(tokens), dtype=torch.bool,
+                                          device=q.device), lv > max_level[:, None]], 1)
         out = self.predictor(seq, src_key_padding_mask=mask)[:, 0]
         feat = self.out_norm(out)
         pred = F.normalize(self.head(feat).view(-1, self.hypotheses, CODE_DIM).float(), dim=-1)
@@ -302,20 +334,40 @@ def validate(model, vset: CommitSet, items, centers, max_nodes, device, batch_si
     """Distance moyenne (meilleure hypothèse) : modèle complet, modèle restreint au
     niveau 0 de la pyramide (contexte local), et référence sans contexte."""
     model.eval()
-    acc = {"full": [], "local": [], "baseline": [], "scale": []}
+    acc = defaultdict(list)
     for i in range(0, len(items), batch_size):
-        b = to_device(vset.batch(items[i:i + batch_size], max_nodes), device)
+        chunk = items[i:i + batch_size]
+        b = to_device(vset.batch(chunk, max_nodes), device)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
             full = model(b)
             local = model(b, torch.zeros_like(b["scale"]))
-        acc["full"].append(distances(full, b["target"]).min(1).values.cpu())
+            if model.intent:
+                # Sans message, et avec le message d'un AUTRE commit (échange) :
+                # si l'intention sert, le bon message doit faire mieux que les deux.
+                none = model(b, use_intent=False)
+                msgs = [vset.message(it) for it in chunk]
+                swapped = to_device(vset.batch(chunk, max_nodes,
+                                               messages=msgs[1:] + msgs[:1]), device)
+                swap = model(swapped)
+        d = distances(full, b["target"]).min(1).values
+        acc["full"].append(d.cpu())
         acc["local"].append(distances(local, b["target"]).min(1).values.cpu())
         c = centers.to(device)[b["scale"]]
         acc["baseline"].append(distances(c, b["target"]).min(1).values.cpu())
         acc["scale"].append(b["scale"].cpu())
+        if model.intent:
+            has = b["has_msg"][b["win_sample"]]
+            acc["nointent"].append(distances(none, b["target"]).min(1).values.cpu())
+            acc["swap"].append(distances(swap, b["target"]).min(1).values.cpu())
+            acc["has"].append(has.cpu())
     model.train()
     res = {k: torch.cat(v) for k, v in acc.items()}
     out = {f"val_{k}": float(res[k].mean()) for k in ("full", "local", "baseline")}
+    if model.intent and res["has"].any():
+        h = res["has"]
+        out["val_nointent"] = float(res["nointent"].mean())
+        out["msg_gain"] = float((res["nointent"][h] - res["full"][h]).mean())
+        out["swap_gain"] = float((res["swap"][h] - res["full"][h]).mean())
     for j, lines in enumerate(WINDOW_SCALES):
         sel = res["scale"] == j
         if sel.any():
@@ -355,6 +407,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--val-every", type=int, default=500)
     p.add_argument("--val-samples", type=int, default=600)
     p.add_argument("--patience", type=int, default=8, help="validations sans progrès")
+    p.add_argument("--intent", action="store_true",
+                   help="étape 8c : conditionne la prédiction sur le message du commit")
+    p.add_argument("--intent-drop", type=float, default=0.5,
+                   help="part des commits dont le message est masqué à l'entraînement")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--wandb-project", default="")
     args = p.parse_args(argv)
@@ -374,7 +430,7 @@ def main(argv: list[str] | None = None) -> int:
     vitems = random.Random(1).sample(vset.items, min(args.val_samples, len(vset)))
     vitems.sort(key=lambda it: (it[0], vset.sample(it)[1]["snapshot"]))
 
-    model = CommitJEPA(args.hidden, hypotheses=args.hypotheses).to(device)
+    model = CommitJEPA(args.hidden, hypotheses=args.hypotheses, intent=args.intent).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.05)
     warmup = 500
     sched = torch.optim.lr_scheduler.LambdaLR(
@@ -403,8 +459,11 @@ def main(argv: list[str] | None = None) -> int:
         lvl = torch.full_like(b["scale"], len(PYRAMID) - 1)
         drop = torch.rand(len(lvl), device=device) < args.level_drop
         lvl[drop] = torch.randint(0, len(PYRAMID), (int(drop.sum()),), device=device)
+        # Masquage de l'intention : le modèle doit savoir prédire avec ET sans
+        # message (le canal « écart d'intention » compare les deux)
+        show = torch.rand(len(items), device=device) >= args.intent_drop
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            pred = model(b, lvl)
+            pred = model(b, lvl, use_intent=show)
         d = distances(pred, b["target"])
         loss = wta_loss(d)
         opt.zero_grad(set_to_none=True)

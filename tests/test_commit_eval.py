@@ -66,3 +66,36 @@ def test_score_columns_rank_by_size():
             assert c in r
         assert 0 <= r["pc_size"] <= 1
         assert r["combo_size"] == max(r["pc_size"], r["jepa_size"])
+
+
+def test_intent_channel_and_swap(injected, tmp_path):
+    """Modèle à intention : canal jint présent ; message échangé ≠ le sien."""
+    from scan_jepa.commit_dataset import build_repo
+    from scan_jepa.commit_eval import message_pool
+    from test_commit_dataset import _commit, _git  # noqa: F401
+    from scan_jepa.history import build_history
+
+    r = tmp_path / "toy"
+    r.mkdir()
+    _git(r, "init", "-q")
+    _commit(r, {"m.py": "def f(x):\n    return x\n"}, "initial import")
+    _commit(r, {"m.py": "def f(x):\n    y = x * 2\n    return y\n"}, "Double the value in f")
+    _commit(r, {"m.py": "def f(x):\n    y = x * 2\n    print(y)\n    return y\n"},
+            "Print the doubled value")
+    build_history(r, tmp_path / "hist", n=10, mode="no-merges", snapshot_every=1)
+    build_repo(tmp_path / "hist" / "toy", tmp_path / "ds" / "toy", FakeEmbedder())
+    cset = CommitSet(tmp_path / "ds")
+    torch.manual_seed(0)
+    model = CommitJEPA(hidden=32, gnn_layers=1, pred_layers=1, hypotheses=2, intent=True)
+    with torch.no_grad():
+        model.no_intent.normal_()
+    cpu = torch.device("cpu")
+    own = jepa_scores(model, cset, 4096, cpu)
+    swapped = jepa_scores(model, cset, 4096, cpu, swap=True)
+    assert all("jint" in v for v in own.values())
+    assert any(own[k]["jint"] != swapped[k]["jint"] for k in own)
+    pool = message_pool(cset)
+    assert sum(len(v) for v in pool.values()) == len(cset)
+    _, ds, _ = injected
+    inj = jepa_scores(model, CommitSet(ds), 4096, cpu, pool={"mini_repo": pool["toy"]})
+    assert all("jint" in v for v in inj.values())
