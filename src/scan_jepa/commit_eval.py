@@ -214,6 +214,19 @@ def jepa_scores(model, cset: CommitSet, max_nodes: int, device, batch_size: int 
     return best
 
 
+class Ensemble(list):
+    """Plusieurs JEPA (graines différentes) notés ensemble : distances moyennées."""
+
+    @property
+    def intent(self) -> bool:
+        return all(m.intent for m in self)
+
+    def eval(self):
+        for m in self:
+            m.eval()
+        return self
+
+
 def _score_pass(model, cset, items, max_nodes, device, batch_size, centers, head, pick,
                 r) -> dict:
     """Un passage de notation ; pick(item, r) → message (Tensor), None (pas de
@@ -226,23 +239,31 @@ def _score_pass(model, cset, items, max_nodes, device, batch_size, centers, head
         msgs = None if all(m is False for m in msgs) else [
             cset.message(it) if m is False else m for it, m in zip(chunk, msgs)]
         b = to_device(cset.batch(chunk, max_nodes, messages=msgs), device)
-        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            full, feat = model(b, return_feat=True)
-            local = model(b, torch.zeros_like(b["scale"]))
-            nomsg = model(b, use_intent=False) if model.intent else None
-        d = distances(full, b["target"]).min(1).values
-        cols = {"jepa": d, "jlocal": distances(local, b["target"]).min(1).values}
-        if nomsg is not None:
-            # Sans message disponible, l'écart d'intention vaut 0 (aucune information)
-            d_nm = distances(nomsg, b["target"]).min(1).values
-            cols["jint"] = d - d_nm
+        members = list(model) if isinstance(model, Ensemble) else [model]
+        acc = defaultdict(list)
+        for m in members:
+            with torch.autocast(device.type, dtype=torch.bfloat16,
+                                enabled=device.type == "cuda"):
+                full, feat = m(b, return_feat=True)
+                local = m(b, torch.zeros_like(b["scale"]))
+                nomsg = m(b, use_intent=False) if m.intent else None
+            acc["jepa"].append(distances(full, b["target"]).min(1).values.float())
+            acc["jlocal"].append(distances(local, b["target"]).min(1).values.float())
+            if nomsg is not None:
+                acc["jnm"].append(distances(nomsg, b["target"]).min(1).values.float())
+        # Ensemble : moyenne des distances des modèles (comme moyenner les cartes de
+        # plusieurs réseaux de segmentation pour lisser leur bruit propre)
+        cols = {k: torch.stack(v).mean(0) for k, v in acc.items()}
+        d = cols["jepa"]
+        if "jnm" in cols:
+            # Sans message disponible, l'écart d'intention vaut 0 (aucune information).
             # jnm : surprise du contenu SANS message, sur laquelle le message choisi
             # par l'attaquant n'a aucune prise
-            cols["jnm"] = d_nm
+            cols["jint"] = d - cols["jnm"]
         if centers is not None:
             base = distances(centers.to(device)[b["scale"]], b["target"]).min(1).values
             cols["jrel"] = d - base
-        if head is not None:
+        if head is not None and len(members) == 1:
             cols["jz"] = zscore(d, *head(feat))
         cols = {k: v.float().tolist() for k, v in cols.items()}
         for w, (item, _) in enumerate(b["ref"]):
@@ -310,7 +331,8 @@ def add_mean_channel(rows: list[dict], name: str = "jint") -> None:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="JEPA de contexte vs PatchCore (étape 8b)")
-    p.add_argument("--ckpt", type=Path, default=Path("runs/cjepa/best.pt"))
+    p.add_argument("--ckpt", type=Path, nargs="+", default=[Path("runs/cjepa/best.pt")],
+                   help="un ou plusieurs checkpoints (plusieurs = ensemble moyenné)")
     p.add_argument("--history", type=Path, default=Path("data/history_val"))
     p.add_argument("--val-ds", type=Path, default=Path("data/commit_ds/val"))
     p.add_argument("--injected", type=Path, default=Path("data/injected"))
@@ -342,11 +364,13 @@ def main(argv: list[str] | None = None) -> int:
     print(f"PatchCore : {len(pc_hist)} commits, {len(pc_inj)} injectés", flush=True)
 
     from .commit_norm import ErrorHead, load_model
-    model, ckpt = load_model(args.ckpt, device)
+    loaded = [load_model(c, device) for c in args.ckpt]
+    ckpt = loaded[0][1]
+    model = loaded[0][0] if len(loaded) == 1 else Ensemble(m for m, _ in loaded)
     max_nodes = 2 ** ckpt["config"]["max_log2"]
     head = None
-    head_path = args.err_head or args.ckpt.parent / "err_head.pt"
-    if head_path.exists():
+    head_path = args.err_head or args.ckpt[0].parent / "err_head.pt"
+    if len(loaded) == 1 and head_path.exists():
         h = torch.load(head_path, weights_only=True)
         head = ErrorHead(h["hidden"]).to(device)
         head.load_state_dict(h["head"])

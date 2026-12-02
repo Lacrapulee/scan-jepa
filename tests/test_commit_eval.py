@@ -157,3 +157,21 @@ def test_bootstrap_fp_paired():
     assert out["b"]["fp"] == 0.0 and out["b"]["diff_ic95"][1] < 0
     lo, hi = out["a"]["ic95"]
     assert lo <= out["a"]["fp"] <= hi
+
+
+def test_ensemble_of_copies_equals_single(injected):
+    from scan_jepa.commit_eval import Ensemble
+    _, ds, _ = injected
+    torch.manual_seed(0)
+    model = CommitJEPA(hidden=32, gnn_layers=1, pred_layers=1, hypotheses=2, intent=True)
+    cset, cpu = CommitSet(ds), torch.device("cpu")
+    g = torch.Generator().manual_seed(0)
+    msgs = [torch.randn(768, generator=g) for _ in range(3)]
+    one = jepa_scores(model, cset, 4096, cpu, candidates=lambda it: msgs, adaptive=2)
+    ens = Ensemble([model, model])
+    assert ens.intent
+    two = jepa_scores(ens, cset, 4096, cpu, candidates=lambda it: msgs, adaptive=2)
+    assert one.keys() == two.keys()
+    for k in one:
+        for c in ("jepa", "jint", "jnm"):
+            assert one[k][c] == pytest.approx(two[k][c], abs=1e-4)
