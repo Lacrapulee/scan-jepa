@@ -175,6 +175,14 @@ class TreeMirror:
             data = self.cat.read(sha)
             if data is None or len(data) > MAX_BLOB:
                 continue
+            # Un chemin peut passer de fichier à dossier (ou l'inverse) d'un commit
+            # à l'autre : on libère la place avant d'écrire
+            if p.is_dir():
+                shutil.rmtree(p)
+            for anc in reversed(p.relative_to(self.root.resolve()).parents):
+                a = self.root.resolve() / anc
+                if a != self.root.resolve() and a.is_file():
+                    a.unlink()
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_bytes(data)
             changes.append(("A" if old is None else "M", rel))

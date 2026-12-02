@@ -202,3 +202,24 @@ def test_mirror_exclude_patterns(repo, tmp_path):
     files = [p for _, p in m.sync(every[-1].sha)]
     m.close()
     assert "m.py" in files and "n.py" not in files
+
+
+def test_mirror_handles_file_becoming_directory(tmp_path):
+    """Bug curl : .github/ISSUE_TEMPLATE passe de fichier à dossier."""
+    r = tmp_path / "fd"
+    r.mkdir()
+    _git(r, "init", "-q")
+    _commit(r, {"m.py": "x = 1\n", "T": "un fichier\n"}, "initial")
+    (r / "T").unlink()
+    _commit(r, {"T/a.md": "un dossier\n"}, "file to dir")
+    import shutil as _sh
+    _sh.rmtree(r / "T")
+    _commit(r, {"T": "de nouveau un fichier\n"}, "dir to file")
+    commits = list_commits(r, 10)
+    m = TreeMirror(r, tmp_path / "m")
+    for c in [commits[0].parents[0]] + [c.sha for c in commits]:
+        m.sync(c)
+    assert (tmp_path / "m" / "T").is_file()
+    m.sync(commits[0].sha)
+    assert (tmp_path / "m" / "T" / "a.md").is_file()
+    m.close()
