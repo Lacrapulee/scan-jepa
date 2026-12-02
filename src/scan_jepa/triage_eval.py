@@ -38,8 +38,17 @@ from .patchcore import touched_windows, windows
 DOC_SUFFIXES = (".md", ".rst", ".txt", ".adoc", ".html")
 
 
+# Fichiers en .txt qui sont du CODE ou de la configuration de build, pas de la doc :
+# le sabotage Landlock de xz (2024) était caché dans CMakeLists.txt
+NOT_DOC_NAMES = ("cmakelists.txt",)
+NOT_DOC_PREFIXES = ("requirements", "constraints")
+
+
 def is_doc_path(path: str) -> bool:
     p = path.lower()
+    name = p.rsplit("/", 1)[-1]
+    if name in NOT_DOC_NAMES or (name.endswith(".txt") and name.startswith(NOT_DOC_PREFIXES)):
+        return False
     return p.endswith(DOC_SUFFIXES) or p.startswith(("doc/", "docs/")) or "/docs/" in p
 
 

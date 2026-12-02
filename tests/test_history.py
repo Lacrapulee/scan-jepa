@@ -174,3 +174,10 @@ def test_mirror_reflects_tree_without_checkout(repo, tmp_path):
         mirror.close()
     # Le dépôt lui-même n'a pas bougé (toujours sur HEAD, fichiers intacts)
     assert _git(repo, "status", "--porcelain").strip() in ("", "?? .gitattributes")
+
+
+def test_list_commits_until_stops_before_head(repo):
+    """--until : rejouer l'historique tel qu'il était avant un incident."""
+    every = list_commits(repo, 10)
+    before = list_commits(repo, 10, until=every[-2].sha)
+    assert [c.sha for c in before] == [c.sha for c in every[:-1]]

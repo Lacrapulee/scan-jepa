@@ -89,8 +89,10 @@ class Commit:
     message: str
 
 
-def list_commits(repo: Path, n: int, mode: str = "first-parent") -> list[Commit]:
-    """Les n commits les plus récents, du plus ancien au plus récent.
+def list_commits(repo: Path, n: int, mode: str = "first-parent",
+                 until: str = "HEAD") -> list[Commit]:
+    """Les n commits les plus récents jusqu'à `until` (révision ; HEAD par défaut),
+    du plus ancien au plus récent.
 
     mode "first-parent" : la chaîne principale (merges compris, comparés à leur
       premier parent) ; commits consécutifs.
@@ -101,7 +103,7 @@ def list_commits(repo: Path, n: int, mode: str = "first-parent") -> list[Commit]
     superficiel) est écarté."""
     sel = ["--first-parent"] if mode == "first-parent" else ["--no-merges", "--topo-order"]
     raw = git(repo, "log", *sel, f"-n{n + 1}", "--format=%H%x00%P%x00%at%x00%B%x1e",
-              "HEAD").decode("utf-8", "replace")
+              until, "--").decode("utf-8", "replace")
     commits = []
     for rec in raw.split("\x1e"):
         rec = rec.strip("\n")
@@ -192,7 +194,7 @@ def load_text_store(repo_dir: Path) -> dict[str, str]:
 
 
 def build_history(repo: Path, out_dir: Path, n: int = 150, mode: str = "first-parent",
-                  snapshot_every: int = 0) -> list[dict]:
+                  snapshot_every: int = 0, until: str = "HEAD") -> list[dict]:
     """Rejoue les n derniers commits et enregistre les nœuds touchés.
 
     Pour chaque commit, `parent_texts` (nœud → hash) décrit l'état AVANT le
@@ -210,7 +212,7 @@ def build_history(repo: Path, out_dir: Path, n: int = 150, mode: str = "first-pa
     from .inject import changed_nodes, node_texts
 
     logging.disable(logging.WARNING)
-    commits = list_commits(repo, n, mode)
+    commits = list_commits(repo, n, mode, until)
     dest = out_dir / repo.name
     dest.mkdir(parents=True, exist_ok=True)
     if not commits:
@@ -284,10 +286,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-n", type=int, default=150, help="commits récents par dépôt")
     parser.add_argument("--mode", choices=["first-parent", "no-merges"], default="first-parent")
     parser.add_argument("--snapshot-every", type=int, default=0)
+    parser.add_argument("--until", default="HEAD",
+                        help="révision de fin (ex. état d'un dépôt avant un incident)")
     args = parser.parse_args(argv)
     for name in args.repos:
         recs = build_history(args.repos_dir / name, args.out_dir, args.n, args.mode,
-                             args.snapshot_every)
+                             args.snapshot_every, args.until)
         n_changed = sum(1 for r in recs if r.get("texts"))
         print(json.dumps({"repo": name, "commits": len(recs), "with_changes": n_changed}),
               flush=True)
