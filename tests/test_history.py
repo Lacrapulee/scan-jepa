@@ -181,3 +181,24 @@ def test_list_commits_until_stops_before_head(repo):
     every = list_commits(repo, 10)
     before = list_commits(repo, 10, until=every[-2].sha)
     assert [c.sha for c in before] == [c.sha for c in every[:-1]]
+
+
+def test_build_history_on_explicit_shas(repo, tmp_path):
+    """--shas-file : rejouer des commits précis, non consécutifs."""
+    from scan_jepa.history import commits_from_shas
+    every = list_commits(repo, 10)
+    pick = [every[-1].sha, every[0].sha]
+    got = commits_from_shas(repo, pick)
+    assert {c.sha for c in got} == set(pick)
+    assert [c.date for c in got] == sorted(c.date for c in got)  # du plus ancien au plus récent
+    recs = build_history(repo, tmp_path / "h", shas=pick)
+    assert [r["sha"] for r in recs] == [c.sha for c in got]
+    assert all(r["parent"] == c.parents[0] for r, c in zip(recs, got))
+
+
+def test_mirror_exclude_patterns(repo, tmp_path):
+    every = list_commits(repo, 10)
+    m = TreeMirror(repo, tmp_path / "m", exclude=("n.*",))
+    files = [p for _, p in m.sync(every[-1].sha)]
+    m.close()
+    assert "m.py" in files and "n.py" not in files

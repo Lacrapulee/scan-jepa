@@ -50,6 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--attack", nargs="+", required=True, help="SHA des commits malveillants")
     p.add_argument("--out", type=Path, default=Path("runs/real_eval"))
     p.add_argument("--top", type=int, default=15)
+    p.add_argument("--repos", nargs="*", default=None, help="limiter à ces dépôts")
     args = p.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -72,6 +73,8 @@ def main(argv: list[str] | None = None) -> int:
     max_nodes = 2 ** ckpt["config"]["max_log2"]
     js = jepa_scores(model, CommitSet(args.ds), max_nodes, device,
                      centers=ckpt.get("centers"))
+    if args.repos:
+        pc_rows = [r for r in pc_rows if r["repo"] in args.repos]
     rows = merge_rows(pc_rows, js, "sha")
     add_mean_channel(rows)
     calib, evals = split_by_time(rows)

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import fnmatch
 import json
 import logging
 import os
@@ -136,8 +137,11 @@ class TreeMirror:
     """Copie de travail qui reflète un arbre Git ; on la fait passer d'un commit à
     l'autre en n'écrivant que les fichiers qui changent."""
 
-    def __init__(self, repo: Path, dest: Path):
+    def __init__(self, repo: Path, dest: Path, exclude: tuple[str, ...] = ()):
         self.repo, self.root = repo, dest
+        # Motifs (fnmatch) de chemins ignorés, ex. « *.phpt » : les 16 000 fichiers de
+        # test de php-src rendraient chaque graphe 5 fois plus gros
+        self.exclude = tuple(exclude)
         if dest.exists():
             shutil.rmtree(dest)
         dest.mkdir(parents=True)
@@ -152,6 +156,9 @@ class TreeMirror:
     def sync(self, rev: str) -> list[tuple[str, str]]:
         """Met la copie dans l'état de `rev`. Renvoie [(statut, chemin)]."""
         new = tree_entries(self.repo, rev)
+        if self.exclude:
+            new = {r: s for r, s in new.items()
+                   if not any(fnmatch.fnmatch(r, pat) for pat in self.exclude)}
         changes = []
         for rel in self.entries.keys() - new.keys():
             p = self._safe_path(rel)
@@ -193,8 +200,28 @@ def load_text_store(repo_dir: Path) -> dict[str, str]:
     return store
 
 
+def commits_from_shas(repo: Path, shas: list[str]) -> list[Commit]:
+    """Commits donnés explicitement (ex. commits étiquetés), du plus ancien au plus
+    récent ; les commits racines (sans parent) sont écartés."""
+    if not shas:
+        return []
+    raw = git(repo, "log", "--no-walk=unsorted", "--format=%H%x00%P%x00%at%x00%B%x1e",
+              *shas, "--").decode("utf-8", "replace")
+    commits = []
+    for rec in raw.split("\x1e"):
+        rec = rec.strip("\n")
+        if not rec:
+            continue
+        sha, parents, date, msg = rec.split("\x00", 3)
+        if parents.split():
+            commits.append(Commit(sha, parents.split(), int(date), msg.strip()))
+    return sorted(commits, key=lambda c: c.date)
+
+
 def build_history(repo: Path, out_dir: Path, n: int = 150, mode: str = "first-parent",
-                  snapshot_every: int = 0, until: str = "HEAD") -> list[dict]:
+                  snapshot_every: int = 0, until: str = "HEAD",
+                  shas: list[str] | None = None,
+                  exclude: tuple[str, ...] = ()) -> list[dict]:
     """Rejoue les n derniers commits et enregistre les nœuds touchés.
 
     Pour chaque commit, `parent_texts` (nœud → hash) décrit l'état AVANT le
@@ -212,12 +239,12 @@ def build_history(repo: Path, out_dir: Path, n: int = 150, mode: str = "first-pa
     from .inject import changed_nodes, node_texts
 
     logging.disable(logging.WARNING)
-    commits = list_commits(repo, n, mode, until)
+    commits = commits_from_shas(repo, shas) if shas else list_commits(repo, n, mode, until)
     dest = out_dir / repo.name
     dest.mkdir(parents=True, exist_ok=True)
     if not commits:
         return []
-    mirror = TreeMirror(repo, out_dir / "_work" / repo.name)
+    mirror = TreeMirror(repo, out_dir / "_work" / repo.name, exclude)
     records = []
     store: dict[str, str] = {}
 
@@ -286,12 +313,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-n", type=int, default=150, help="commits récents par dépôt")
     parser.add_argument("--mode", choices=["first-parent", "no-merges"], default="first-parent")
     parser.add_argument("--snapshot-every", type=int, default=0)
+    parser.add_argument("--shas-file", type=Path, default=None,
+                        help="JSON {dépôt: [sha, ...]} : rejoue ces commits précis")
+    parser.add_argument("--exclude", nargs="*", default=[],
+                        help="motifs de chemins ignorés (ex. '*.phpt')")
     parser.add_argument("--until", default="HEAD",
                         help="révision de fin (ex. état d'un dépôt avant un incident)")
     args = parser.parse_args(argv)
     for name in args.repos:
         recs = build_history(args.repos_dir / name, args.out_dir, args.n, args.mode,
-                             args.snapshot_every, args.until)
+                             args.snapshot_every, args.until,
+                             json.loads(args.shas_file.read_text(encoding="utf-8")).get(name)
+                             if args.shas_file else None, tuple(args.exclude))
         n_changed = sum(1 for r in recs if r.get("texts"))
         print(json.dumps({"repo": name, "commits": len(recs), "with_changes": n_changed}),
               flush=True)
