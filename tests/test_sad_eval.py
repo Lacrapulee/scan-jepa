@@ -17,3 +17,11 @@ def test_bootstrap_auc_separation_parfaite_et_reference():
     # La référence contre elle-même : écart nul
     assert ci["ref"][3] == 0.0 and ci["ref"][4] == 0.0
     assert dlo >= 0 and dhi > 0  # « bon » ne perd jamais contre la référence
+
+
+def test_calibrated_monotone_et_nul_sous_les_sains():
+    from scan_jepa.sad_eval import calibrated
+    c = calibrated(lambda x: x, [1.0, 2.0, 3.0, 4.0])
+    assert c(0.0) == 0.0             # moins surprenant que tous les sains
+    assert c(2.5) < c(5.0)           # monotone
+    assert c(100.0) == c(5.0)        # plafonné au-delà du plus grand sain

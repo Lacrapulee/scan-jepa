@@ -16,7 +16,9 @@ SAD (avec étiquettes). Trois jeux de test :
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
+import math
 import random
 import sys
 from pathlib import Path
@@ -41,6 +43,20 @@ def to_ranks(scores: list[float]) -> list[float]:
     for k, i in enumerate(order):
         r[i] = k / max(1, len(scores) - 1)
     return r
+
+
+def calibrated(score, calib: list):
+    """Score -> -log(1 - rang parmi des commits sains de calibration).
+
+    Comme `fisher` de commit_eval : met deux scores d'échelles différentes sur la
+    même échelle (« à quel point c'est rare chez les sains ») avant de les sommer."""
+    ref = sorted(score(f) for f in calib)
+
+    def cdf(f):
+        x = score(f)
+        lo, hi = bisect.bisect_left(ref, x), bisect.bisect_right(ref, x)
+        return -math.log(1 - (lo + 0.5 * (hi - lo)) / (len(ref) + 1))
+    return cdf
 
 
 def bootstrap_auc(pos: dict, neg: dict, ref: str, n: int = 2000, seed: int = 0) -> dict:
@@ -79,6 +95,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--steps", type=int, default=3000)
     p.add_argument("--eta", type=float, default=1.0)
     p.add_argument("--seeds", type=int, default=3)
+    p.add_argument("--calib", type=int, default=500,
+                   help="commits sains de calibration pour la fusion (hors entraînement)")
+    p.add_argument("--label-repos", nargs="*", default=None,
+                   help="dépôts étiquetés à utiliser (défaut : tous)")
     p.add_argument("--out", type=Path, default=Path("runs/sad_eval"))
     args = p.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
@@ -92,37 +112,52 @@ def main(argv: list[str] | None = None) -> int:
     def feats_of(cset, items=None, mw=64):
         return window_features(model, cset, max_nodes, device, items=items, max_windows=mw)
 
-    # --- sains d'entraînement (dépôts d'entraînement du JEPA)
+    # --- sains d'entraînement (dépôts d'entraînement du JEPA) + calibration disjointe
     tset = CommitSet(args.train_ds)
-    t_items = rng.sample(tset.items, min(args.normals, len(tset.items)))
+    pool = rng.sample(tset.items, min(args.normals + args.calib, len(tset.items)))
+    t_items, c_items = pool[:args.normals], pool[args.normals:]
     normal = list(feats_of(tset, t_items, mw=16).values())
-    print(f"sains d'entraînement : {len(normal)} commits", flush=True)
+    calib = list(feats_of(tset, c_items).values())  # pour la fusion (rangs)
+    print(f"sains : {len(normal)} entraînement, {len(calib)} calibration", flush=True)
 
-    # --- curl : VIC + témoins, découpage temporel
-    labels = json.loads(args.labels.read_text(encoding="utf-8"))["curl_curl"]
-    vic = {v["sha"] for v in labels["vic"]}
-    ctrl_of = labels["control"]
+    # --- VIC + témoins de chaque dépôt étiqueté, découpage temporel par dépôt
+    all_labels = json.loads(args.labels.read_text(encoding="utf-8"))
     lset = CommitSet(args.labels_ds)
     lfeats = feats_of(lset)
-    by_sha = {lset.sample(it)[1]["sha"]: (it, lset.sample(it)[1]["date"]) for it in lfeats}
-    vics = sorted((s for s in vic if s in by_sha), key=lambda s: by_sha[s][1])
-    cut = int(len(vics) * (1 - args.test_frac))
-    split = {"train": vics[:cut], "test": vics[cut:]}
-
-    def ctrls(shas):
-        return [c for s in shas for c in ctrl_of.get(s, []) if c in by_sha]
-    anomal = [lfeats[by_sha[s][0]] for s in split["train"]]
-    normal_tr = normal + [lfeats[by_sha[c][0]] for c in ctrls(split["train"])]
-    test_pos = [lfeats[by_sha[s][0]] for s in split["test"]]
-    test_neg = [lfeats[by_sha[c][0]] for c in ctrls(split["test"])]
+    by_sha = {}
+    for it in lfeats:
+        repo, smp = lset.sample(it)
+        by_sha[smp["sha"]] = (it, smp["date"], repo["name"])
+    anomal = {}            # dépôt -> commits VIC d'entraînement
+    normal_ctrl = []       # témoins d'entraînement (tous dépôts)
+    test = []              # (dépôt, étiquette, features, taille)
 
     def n_windows(sha):  # taille réelle (sans plafond de fenêtres)
         a, b = lset.sample(by_sha[sha][0])[1]["win_slice"]
         return float(b - a)
-    size_pos = [n_windows(s) for s in split["test"]]
-    size_neg = [n_windows(c) for c in ctrls(split["test"])]
-    print(f"VIC curl : {len(anomal)} entraînement, {len(test_pos)} test "
-          f"(témoins test : {len(test_neg)})", flush=True)
+    for name, lab in all_labels.items():
+        if name == "real" or (args.label_repos and name not in args.label_repos):
+            continue
+        ctrl_of = lab["control"]
+        vics = sorted((v["sha"] for v in lab["vic"] if v["sha"] in by_sha),
+                      key=lambda s: by_sha[s][1])
+        if not vics:
+            continue
+        cut = int(len(vics) * (1 - args.test_frac))
+        tr, te = vics[:cut], vics[cut:]
+        anomal[name] = [lfeats[by_sha[s][0]] for s in tr]
+        normal_ctrl += [lfeats[by_sha[c][0]] for s in tr for c in ctrl_of.get(s, [])
+                        if c in by_sha]
+        test += [(name, 1, lfeats[by_sha[s][0]], n_windows(s)) for s in te]
+        test += [(name, 0, lfeats[by_sha[c][0]], n_windows(c))
+                 for s in te for c in ctrl_of.get(s, []) if c in by_sha]
+        n_pos = len(te)
+        n_neg = sum(1 for t in test if t[0] == name and t[1] == 0)
+        print(f"VIC {name} : {len(tr)} entraînement, {n_pos} test (témoins test : {n_neg})",
+              flush=True)
+    normal_tr = normal + normal_ctrl
+    test_pos = [t for t in test if t[1] == 1]
+    test_neg = [t for t in test if t[1] == 0]
 
     # --- témoin synthétique
     vset, iset = CommitSet(args.val_ds), CommitSet(args.injected_ds)
@@ -140,8 +175,11 @@ def main(argv: list[str] | None = None) -> int:
             real.setdefault(repo["name"], []).append((smp["sha"], smp["date"], f))
 
     def evaluate(score) -> dict:
-        res = {"vic_auc": auc([score(f) for f in test_pos], [score(f) for f in test_neg]),
+        res = {"vic_auc": auc([score(t[2]) for t in test_pos], [score(t[2]) for t in test_neg]),
                "synth_auc": auc([score(f) for f in inj_mal], [score(f) for f in vfeats])}
+        if "curl_curl" in anomal:
+            res["vic_auc_curl"] = auc([score(t[2]) for t in test_pos if t[0] == "curl_curl"],
+                                      [score(t[2]) for t in test_neg if t[0] == "curl_curl"])
         for repo, rows in real.items():
             rows = sorted(rows, key=lambda r: r[1])
             recent = rows[len(rows) // 2:]  # même convention que real_eval
@@ -155,42 +193,55 @@ def main(argv: list[str] | None = None) -> int:
                     res[f"{repo}:{bad[:8]}"] = "non noté"
         return res
 
-    # Scores par commit du test VIC, pour les IC (bootstrap apparié)
-    vic_pos = {"taille": size_pos, "JEPA brut": [jepa_raw(f) for f in test_pos]}
-    vic_neg = {"taille": size_neg, "JEPA brut": [jepa_raw(f) for f in test_neg]}
-    report = {"JEPA brut": evaluate(jepa_raw)}
-    for name, an in (("SVDD (sans étiquettes)", []), ("SAD (VIC curl)", anomal)):
-        runs, seed_ranks = [], []
-        for seed in range(args.seeds):
-            head = train_sad(normal_tr, an, device, steps=args.steps, eta=args.eta, seed=seed)
-            head = head.cpu()
-            runs.append(evaluate(lambda f, h=head: commit_score(h, f)))
-            sc = to_ranks([commit_score(head, f) for f in test_pos + test_neg])
-            seed_ranks.append(sc)
-        # Moyenne des AUC sur les graines ; rangs de la première graine et de chacune
-        agg = {k: sum(r[k] for r in runs) / len(runs) for k in ("vic_auc", "synth_auc")}
+    jepa_cal = calibrated(jepa_raw, calib)
+    # Méthodes : nom -> une fonction de score par graine
+    methods = {"JEPA brut": [jepa_raw]}
+    sad_sets = {"SAD (curl seul)": anomal.get("curl_curl", [])} if "curl_curl" in anomal else {}
+    if len(anomal) > 1 or "curl_curl" not in anomal:
+        sad_sets["SAD (tous dépôts)"] = [f for fs in anomal.values() for f in fs]
+    for name, an in sad_sets.items():
+        heads = [train_sad(normal_tr, an, device, steps=args.steps, eta=args.eta,
+                           seed=seed).cpu() for seed in range(args.seeds)]
+        methods[name] = [lambda f, h=h: commit_score(h, f) for h in heads]
+        # Fusion : somme des surprises calibrées (Fisher), JEPA brut + SAD
+        cal = [calibrated(fn, calib) for fn in methods[name]]
+        methods[f"fusion JEPA + {name}"] = [lambda f, c=c: c(f) + jepa_cal(f) for c in cal]
+        print(f"{name} : entraîné ({len(an)} VIC)", flush=True)
+
+    report = {}
+    vic_pos = {"taille": [t[3] for t in test_pos]}
+    vic_neg = {"taille": [t[3] for t in test_neg]}
+    for name, fns in methods.items():
+        runs = [evaluate(fn) for fn in fns]
+        seed_ranks = [to_ranks([fn(t[2]) for t in test_pos + test_neg]) for fn in fns]
+        agg = {k: sum(r[k] for r in runs) / len(runs) for k in runs[0]
+               if k.startswith(("vic_auc", "synth_auc"))}
         for k in runs[0]:
             if k not in agg:
                 agg[k] = " | ".join(r[k] for r in runs)
         report[name] = agg
         mean = [sum(c) / len(c) for c in zip(*seed_ranks)]  # ensemble des graines
         vic_pos[name], vic_neg[name] = mean[:len(test_pos)], mean[len(test_pos):]
-        print(f"{name} : terminé", flush=True)
 
     ci = bootstrap_auc(vic_pos, vic_neg, ref="taille")
     ci_j = bootstrap_auc(vic_pos, vic_neg, ref="JEPA brut")  # mêmes tirages (graine 0)
     ci_json = {m: list(v) + list(ci_j[m][3:]) for m, v in ci.items()}
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "report.json").write_text(json.dumps({**report, "IC VIC": ci_json}, indent=1, ensure_ascii=False),
-                                          encoding="utf-8")
-    print("\nAUC : VIC récentes de curl vs témoins | backdoors synthétiques vs sains")
+    (args.out / "report.json").write_text(
+        json.dumps({**report, "IC VIC": ci_json}, indent=1, ensure_ascii=False),
+        encoding="utf-8")
+    has_curl = "vic_auc_curl" in report["JEPA brut"]
+    print("\nAUC : VIC test (tous dépôts)" + (" | VIC test curl" if has_curl else "")
+          + " | backdoors synthétiques vs sains")
     for name, r in report.items():
-        print(f"  {name:24} {r['vic_auc']:.3f} | {r['synth_auc']:.3f}")
+        curl = f" | {r['vic_auc_curl']:.3f}" if has_curl else ""
+        print(f"  {name:36} {r['vic_auc']:.3f}{curl} | {r['synth_auc']:.3f}")
     print(f"\nVIC test ({len(test_pos)} vs {len(test_neg)}), graines moyennées, IC 95 % :")
-    print(f"  {'méthode':24} {'AUC':>6} {'IC':>15} {'écart vs taille':>18} {'écart vs JEPA brut':>20}")
+    print(f"  {'méthode':36} {'AUC':>6} {'IC':>15} {'écart vs taille':>18} "
+          f"{'écart vs JEPA brut':>20}")
     for m, (a, lo, hi, dlo, dhi) in ci.items():
         jlo, jhi = ci_j[m][3:]
-        print(f"  {m:24} {a:6.3f}  [{lo:.3f}, {hi:.3f}]  [{dlo:+.3f}, {dhi:+.3f}]"
+        print(f"  {m:36} {a:6.3f}  [{lo:.3f}, {hi:.3f}]  [{dlo:+.3f}, {dhi:+.3f}]"
               f"    [{jlo:+.3f}, {jhi:+.3f}]")
     keys = [k for k in report["JEPA brut"] if ":" in k]
     if keys:
@@ -198,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         for k in keys:
             print(f"  {k}")
             for name, r in report.items():
-                print(f"    {name:24} {r[k]}")
+                print(f"    {name:36} {r[k]}")
     return 0
 
 

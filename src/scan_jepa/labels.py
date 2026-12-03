@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import zipfile
 from pathlib import Path
 
 from .history import git
@@ -60,6 +61,29 @@ def curl_vics(vuln_json: Path) -> list[dict]:
     return uniq
 
 
+def osv_vics(osv_zip: Path, repo_url: str) -> list[dict]:
+    """Commits d'introduction d'un dépôt dans une archive OSV (ex. OSS-Fuzz/all.zip).
+
+    Pour OSS-Fuzz, « introduced » vient d'une bissection automatique du crash : c'est
+    une étiquette bruitée (souvent le bon commit, parfois un voisin)."""
+    norm = repo_url.lower().rstrip("/").removesuffix(".git")
+    out, seen = [], set()
+    with zipfile.ZipFile(osv_zip) as z:
+        for name in sorted(z.namelist()):
+            e = json.loads(z.read(name))
+            for a in e.get("affected", []):
+                for r in a.get("ranges", []):
+                    if r.get("type") != "GIT" or                             r.get("repo", "").lower().rstrip("/").removesuffix(".git") != norm:
+                        continue
+                    for ev in r["events"]:
+                        sha = ev.get("introduced", "0")
+                        if sha != "0" and sha not in seen:
+                            seen.add(sha)
+                            out.append({"sha": sha, "id": e["id"], "cwe": None,
+                                        "summary": e.get("summary", "")})
+    return out
+
+
 def commit_dates(repo: Path, shas: list[str]) -> dict[str, int]:
     raw = git(repo, "log", "--no-walk=unsorted", "--format=%H %at", *shas, "--").decode()
     return {s: int(d) for s, d in (ln.split() for ln in raw.splitlines() if ln.strip())}
@@ -92,20 +116,33 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--curl-repo", type=Path, default=Path("repos/labels/curl_curl"))
     p.add_argument("--out", type=Path, default=Path("data/labels"))
     p.add_argument("--per", type=int, default=1)
+    p.add_argument("--osv-zip", type=Path, default=None)
+    p.add_argument("--osv", nargs="*", default=[],
+                   help="nom=url : dépôts (clonés dans repos/labels/<nom>) à lire dans --osv-zip")
+    p.add_argument("--shas-name", default="shas_curl.json")
     args = p.parse_args(argv)
-    vics = curl_vics(args.curl_json)
-    present = commit_dates(args.curl_repo, [v["sha"] for v in vics])
-    vics = [v for v in vics if v["sha"] in present]
-    ctrl = controls(args.curl_repo, [v["sha"] for v in vics], per=args.per)
-    labels = {"curl_curl": {"vic": vics, "control": ctrl}, "real": REAL_BACKDOORS}
+    path = args.out / "labels.json"
+    # On complète un labels.json existant (curl déjà rejoué) au lieu de l'écraser
+    labels = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    labels["real"] = REAL_BACKDOORS
+    sources = {}
+    if not args.osv:
+        sources["curl_curl"] = (args.curl_repo, curl_vics(args.curl_json))
+    for spec in args.osv:
+        name, url = spec.split("=", 1)
+        sources[name] = (args.curl_repo.parent / name, osv_vics(args.osv_zip, url))
+    to_replay, stats = {}, {}
+    for name, (repo, vics) in sources.items():
+        present = commit_dates(repo, [v["sha"] for v in vics])
+        vics = [v for v in vics if v["sha"] in present]
+        ctrl = controls(repo, [v["sha"] for v in vics], per=args.per)
+        labels[name] = {"vic": vics, "control": ctrl}
+        to_replay[name] = [v["sha"] for v in vics] + [c for cs in ctrl.values() for c in cs]
+        stats[name] = {"vic": len(vics), "témoins": sum(len(c) for c in ctrl.values())}
     args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / "labels.json").write_text(json.dumps(labels, indent=1, ensure_ascii=False),
-                                          encoding="utf-8")
-    shas = [v["sha"] for v in vics] + [c for cs in ctrl.values() for c in cs]
-    (args.out / "shas_curl.json").write_text(json.dumps({"curl_curl": shas}),
-                                             encoding="utf-8")
-    print(json.dumps({"vic": len(vics), "témoins": sum(len(c) for c in ctrl.values()),
-                      "à rejouer": len(shas)}))
+    path.write_text(json.dumps(labels, indent=1, ensure_ascii=False), encoding="utf-8")
+    (args.out / args.shas_name).write_text(json.dumps(to_replay), encoding="utf-8")
+    print(json.dumps(stats, ensure_ascii=False))
     return 0
 
 
